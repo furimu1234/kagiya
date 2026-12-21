@@ -71,8 +71,13 @@ fn github_client() -> Result<reqwest::Client, String> {
         .map_err(|e| format!("HTTPクライアントを作成できません: {e}"))
 }
 
-pub async fn create_pr(s: &Settings, title: &str, body: &str) -> Result<String, String> {
-    let status = run_git(&s.repo_path, &["status", "--porcelain", "--", &s.env_file])?;
+pub async fn create_pr(
+    s: &Settings,
+    file: &str,
+    title: &str,
+    body: &str,
+) -> Result<String, String> {
+    let status = run_git(&s.repo_path, &["status", "--porcelain", "--", file])?;
     if status.trim().is_empty() {
         return Err("暗号化envに変更がありません。先に保存してください".to_string());
     }
@@ -89,19 +94,17 @@ pub async fn create_pr(s: &Settings, title: &str, body: &str) -> Result<String, 
     )?;
 
     let wt_repo = format!("{}/{}", s.repo_path.trim_end_matches(['\\', '/']), wt_rel);
+    let commit_msg = format!("chore(secrets): {file}を更新（kagiya）");
     let result = (|| -> Result<(), String> {
-        let src = Path::new(&s.repo_path).join(&s.env_file);
-        let dst = Path::new(&wt_repo).join(&s.env_file);
+        let src = Path::new(&s.repo_path).join(file);
+        let dst = Path::new(&wt_repo).join(file);
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("worktree側のフォルダを作成できません: {e}"))?;
         }
         std::fs::copy(&src, &dst).map_err(|e| format!("暗号化envをコピーできません: {e}"))?;
-        run_git(&wt_repo, &["add", &s.env_file])?;
-        run_git(
-            &wt_repo,
-            &["commit", "-m", "chore(secrets): envを更新（kagiya）"],
-        )?;
+        run_git(&wt_repo, &["add", file])?;
+        run_git(&wt_repo, &["commit", "-m", &commit_msg])?;
         run_git(&wt_repo, &["push", "-u", "origin", &branch])?;
         Ok(())
     })();

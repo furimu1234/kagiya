@@ -16,7 +16,12 @@ pub struct ServerConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     pub repo_path: String,
+    /// 旧形式（単一ファイル）。env_files への移行と旧版互換のため残す
+    #[serde(default)]
     pub env_file: String,
+    /// 登録済みの暗号化envファイル（リポジトリからの相対パス）。複数登録できる
+    #[serde(default)]
+    pub env_files: Vec<String>,
     pub age_key_path: String,
     pub ssh_dir: String,
     pub servers: Vec<ServerConfig>,
@@ -28,6 +33,7 @@ impl Default for Settings {
         Settings {
             repo_path: String::new(),
             env_file: "secrets/app.sops.env".to_string(),
+            env_files: vec!["secrets/app.sops.env".to_string()],
             age_key_path: home
                 .join(".config")
                 .join("sops")
@@ -63,7 +69,28 @@ pub fn load(app: &tauri::AppHandle) -> Result<Settings, String> {
         return Ok(Settings::default());
     }
     let text = fs::read_to_string(&path).map_err(|e| format!("設定を読めません: {e}"))?;
-    serde_json::from_str(&text).map_err(|e| format!("設定の形式が不正です: {e}"))
+    let mut s: Settings =
+        serde_json::from_str(&text).map_err(|e| format!("設定の形式が不正です: {e}"))?;
+    normalize(&mut s);
+    Ok(s)
+}
+
+/// env_files の正規化: 空白除去・重複除去。旧形式の env_file しか無ければ取り込む
+fn normalize(s: &mut Settings) {
+    let mut files: Vec<String> = Vec::new();
+    for f in &s.env_files {
+        let f = f.trim().replace('\\', "/");
+        if !f.is_empty() && !files.contains(&f) {
+            files.push(f);
+        }
+    }
+    if files.is_empty() && !s.env_file.trim().is_empty() {
+        files.push(s.env_file.trim().replace('\\', "/"));
+    }
+    s.env_files = files;
+    if let Some(first) = s.env_files.first() {
+        s.env_file = first.clone();
+    }
 }
 
 #[tauri::command]
@@ -72,7 +99,8 @@ pub fn get_settings(app: tauri::AppHandle) -> Result<Settings, String> {
 }
 
 #[tauri::command]
-pub fn save_settings(app: tauri::AppHandle, settings: Settings) -> Result<(), String> {
+pub fn save_settings(app: tauri::AppHandle, mut settings: Settings) -> Result<(), String> {
+    normalize(&mut settings);
     let path = settings_path(&app)?;
     let text = serde_json::to_string_pretty(&settings)
         .map_err(|e| format!("設定を変換できません: {e}"))?;
@@ -109,6 +137,7 @@ pub struct DetectedSetup {
     pub repo_path: Option<String>,
     pub age_key_path: Option<String>,
     pub ssh_dir: Option<String>,
+    pub env_files: Vec<String>,
     pub servers: Vec<ServerConfig>,
     pub notes: Vec<String>,
 }
@@ -143,6 +172,7 @@ pub fn detect_setup() -> DetectedSetup {
         repo_path: None,
         age_key_path: None,
         ssh_dir: None,
+        env_files: Vec::new(),
         servers: Vec::new(),
         notes: Vec::new(),
     };
@@ -183,6 +213,13 @@ pub fn detect_setup() -> DetectedSetup {
                     found.notes.push(format!(
                         "WSL（{distro}）のリポジトリを見つけました: ~/{cand}"
                     ));
+                    found.env_files = crate::env::scan_env_files(&repo_unc);
+                    if !found.env_files.is_empty() {
+                        found.notes.push(format!(
+                            "暗号化envファイルを{}件見つけました",
+                            found.env_files.len()
+                        ));
+                    }
                     found.repo_path = Some(repo_unc);
                     break;
                 }

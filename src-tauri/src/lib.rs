@@ -18,6 +18,7 @@ pub fn run() {
             settings::set_github_token,
             settings::has_github_token,
             settings::detect_setup,
+            env::env_list_files,
             env::env_load,
             env::env_save,
             env::env_create_pr,
