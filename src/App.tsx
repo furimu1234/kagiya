@@ -6,6 +6,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { api } from "./api";
 import type {
   Settings,
+  DetectedSetup,
   EnvVar,
   SshKeyInfo,
   GithubKey,
@@ -14,6 +15,20 @@ import type {
 } from "./types";
 
 type Tab = "env" | "ssh" | "settings";
+
+function mergeDetected(base: Settings, d: DetectedSetup): Settings {
+  const servers = [...base.servers];
+  for (const sv of d.servers) {
+    if (!servers.some((s) => s.name === sv.name)) servers.push(sv);
+  }
+  return {
+    ...base,
+    repo_path: base.repo_path || d.repo_path || "",
+    age_key_path: d.age_key_path || base.age_key_path,
+    ssh_dir: d.ssh_dir || base.ssh_dir,
+    servers,
+  };
+}
 
 function useLog() {
   const [lines, setLines] = useState<string[]>([]);
@@ -31,10 +46,30 @@ export default function App() {
   const { lines, log } = useLog();
 
   useEffect(() => {
-    api
-      .getSettings()
-      .then(setSettings)
-      .catch((e) => log(`設定の読み込みに失敗: ${e}`));
+    (async () => {
+      try {
+        const s = await api.getSettings();
+        if (!s.repo_path) {
+          // 初回起動: WSL の中から設定候補を探して埋めておく
+          try {
+            const d = await api.detectSetup();
+            const merged = mergeDetected(s, d);
+            if (merged.repo_path) {
+              await api.saveSettings(merged);
+              setSettings(merged);
+              for (const n of d.notes) log(n);
+              log("設定を自動検出しました。設定タブで確認してください");
+              return;
+            }
+          } catch {
+            /* 検出できなければ手動設定へ */
+          }
+        }
+        setSettings(s);
+      } catch (e) {
+        log(`設定の読み込みに失敗: ${e}`);
+      }
+    })();
     (async () => {
       try {
         const update = await check();
@@ -540,6 +575,17 @@ function SettingsTab({
     }
   };
 
+  const detect = async () => {
+    try {
+      const d = await api.detectSetup();
+      setDraft(mergeDetected(draft, d));
+      for (const n of d.notes) log(n);
+      log("検出結果を入力欄へ入れました。「設定を保存」で確定します");
+    } catch (e) {
+      log(`自動検出に失敗: ${e}`);
+    }
+  };
+
   const saveToken = async () => {
     try {
       await api.setGithubToken(token);
@@ -559,13 +605,19 @@ function SettingsTab({
 
   return (
     <section className="settings">
+      <div className="row">
+        <button onClick={detect}>WSLから自動検出</button>
+        <span className="hint">
+          WSL内のage鍵・リポジトリ・ssh configを探して入力欄へ入れます
+        </span>
+      </div>
       <label>
         リポジトリの場所
         <span className="row">
           <input
             value={draft.repo_path}
             onChange={(e) => setDraft({ ...draft, repo_path: e.target.value })}
-            placeholder="C:\\Users\\you\\your-repo"
+            placeholder="\\wsl.localhost\Ubuntu\home\you\your-repo"
           />
           <button onClick={() => pickDir((p) => setDraft({ ...draft, repo_path: p }))}>
             選択
@@ -609,7 +661,18 @@ function SettingsTab({
       <h2>GitHubトークン</h2>
       <p className="hint">
         PR作成とSSH鍵登録に使います。必要な権限: repo、admin:public_key。
-        {hasToken ? "（保存済み）" : "（未保存）"}
+        {hasToken ? "（保存済み）" : "（未保存）"}{" "}
+        <a
+          href="#"
+          onClick={(e) => {
+            e.preventDefault();
+            openUrl(
+              "https://github.com/settings/tokens/new?scopes=repo,admin:public_key&description=kagiya",
+            );
+          }}
+        >
+          権限入りの作成ページを開く
+        </a>
       </p>
       <span className="row">
         <input
@@ -633,12 +696,12 @@ function SettingsTab({
           />
           <input
             value={s.host}
-            placeholder="ホスト（例: 192.168.1.10）"
+            placeholder="ホスト（例: 192.168.1.10、またはssh configの名前）"
             onChange={(e) => updateServer(i, { host: e.target.value })}
           />
           <input
             value={s.user}
-            placeholder="ユーザー"
+            placeholder="ユーザー（空欄ならssh configの名前として接続）"
             onChange={(e) => updateServer(i, { user: e.target.value })}
           />
           <input

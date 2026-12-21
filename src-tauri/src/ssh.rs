@@ -1,4 +1,5 @@
 use crate::settings::{self, ServerConfig, Settings};
+use crate::wsl;
 use serde::Serialize;
 use ssh_key::{Algorithm, HashAlg, LineEnding, PrivateKey, PublicKey};
 use std::fs;
@@ -84,9 +85,10 @@ pub fn ssh_generate(
     let priv_text = key
         .to_openssh(LineEnding::LF)
         .map_err(|e| format!("秘密鍵を変換できません: {e}"))?;
-    fs::write(&priv_path, priv_text.as_bytes())
-        .map_err(|e| format!("秘密鍵を書けません: {e}"))?;
+    fs::write(&priv_path, priv_text.as_bytes()).map_err(|e| format!("秘密鍵を書けません: {e}"))?;
     set_private_perms(&priv_path);
+    // WSL の .ssh へ書いた場合は WSL 側で 600 にしないと ssh に拒否される
+    wsl::chmod600_wsl(&priv_path.to_string_lossy());
     let pub_text = key
         .public_key()
         .to_openssh()
@@ -113,10 +115,28 @@ fn find_server(s: &Settings, name: &str) -> Result<ServerConfig, String> {
         .ok_or_else(|| format!("サーバー「{name}」が設定にありません"))
 }
 
-fn ssh_args(server: &ServerConfig) -> Vec<String> {
+/// identity_file が WSL のパス、または SSH フォルダが WSL のパスなら WSL の ssh を使う。
+/// 戻り値は (distro, ssh に渡す identity パス)
+fn wsl_ssh_context(s: &Settings, server: &ServerConfig) -> Option<(String, Option<String>)> {
+    if let Some(w) = wsl::parse_wsl_unc(&server.identity_file) {
+        return Some((w.distro, Some(w.linux)));
+    }
+    if let Some(w) = wsl::parse_wsl_unc(&s.ssh_dir) {
+        let identity = if server.identity_file.is_empty() {
+            None
+        } else {
+            Some(wsl::windows_to_wsl_path(&server.identity_file))
+        };
+        return Some((w.distro, identity));
+    }
+    None
+}
+
+fn ssh_args(server: &ServerConfig, identity: Option<&str>) -> Vec<String> {
+    // user が空欄なら host は ssh config の名前（エイリアス）として扱い、
+    // ポートや鍵は config 側の設定を優先する
+    let alias_mode = server.user.trim().is_empty();
     let mut args = vec![
-        "-p".to_string(),
-        server.port.to_string(),
         "-o".to_string(),
         "BatchMode=yes".to_string(),
         "-o".to_string(),
@@ -124,19 +144,47 @@ fn ssh_args(server: &ServerConfig) -> Vec<String> {
         "-o".to_string(),
         "StrictHostKeyChecking=accept-new".to_string(),
     ];
-    if !server.identity_file.is_empty() {
-        args.push("-i".to_string());
-        args.push(server.identity_file.clone());
-        args.push("-o".to_string());
-        args.push("IdentitiesOnly=yes".to_string());
+    if !alias_mode || server.port != 22 {
+        args.push("-p".to_string());
+        args.push(server.port.to_string());
     }
-    args.push(format!("{}@{}", server.user, server.host));
+    if let Some(id) = identity {
+        if !id.is_empty() {
+            args.push("-i".to_string());
+            args.push(id.to_string());
+            args.push("-o".to_string());
+            args.push("IdentitiesOnly=yes".to_string());
+        }
+    }
+    if alias_mode {
+        args.push(server.host.clone());
+    } else {
+        args.push(format!("{}@{}", server.user, server.host));
+    }
     args
 }
 
-fn run_ssh_script(server: &ServerConfig, script: &str) -> Result<String, String> {
-    let mut child = Command::new("ssh")
-        .args(ssh_args(server))
+fn run_ssh_script(s: &Settings, server: &ServerConfig, script: &str) -> Result<String, String> {
+    let mut cmd = match wsl_ssh_context(s, server) {
+        Some((distro, identity)) => {
+            let mut c = Command::new("wsl.exe");
+            c.args(["-d", &distro, "--", "ssh"]);
+            c.args(ssh_args(server, identity.as_deref()));
+            c
+        }
+        None => {
+            let mut c = Command::new("ssh");
+            let identity = if server.identity_file.is_empty() {
+                None
+            } else {
+                Some(server.identity_file.as_str())
+            };
+            c.args(ssh_args(server, identity));
+            c
+        }
+    };
+    wsl::no_window(&mut cmd);
+    let mut child = cmd
         .arg("bash -s")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -170,6 +218,7 @@ pub fn server_list_keys(
     let s = settings::load(&app)?;
     let server = find_server(&s, &server_name)?;
     let text = run_ssh_script(
+        &s,
         &server,
         "cat ~/.ssh/authorized_keys 2>/dev/null || true\n",
     )?;
@@ -200,7 +249,7 @@ pub fn server_distribute(
     let script = format!(
         "mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys\nif grep -qF '{public_key}' ~/.ssh/authorized_keys; then echo ALREADY; else echo '{public_key}' >> ~/.ssh/authorized_keys; echo ADDED; fi\n"
     );
-    let out = run_ssh_script(&server, &script)?;
+    let out = run_ssh_script(&s, &server, &script)?;
     if out.contains("ALREADY") {
         Ok(format!("既に登録済みです（{fp}）"))
     } else {
@@ -222,7 +271,7 @@ pub fn server_remove(
     let script = format!(
         "if [ -f ~/.ssh/authorized_keys ]; then grep -vF '{public_key}' ~/.ssh/authorized_keys > ~/.ssh/authorized_keys.kagiya && mv ~/.ssh/authorized_keys.kagiya ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys; echo REMOVED; else echo NOFILE; fi\n"
     );
-    let out = run_ssh_script(&server, &script)?;
+    let out = run_ssh_script(&s, &server, &script)?;
     if out.contains("NOFILE") {
         Ok("authorized_keysがありませんでした".to_string())
     } else {

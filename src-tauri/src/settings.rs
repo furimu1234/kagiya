@@ -1,6 +1,7 @@
+use crate::wsl;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tauri::Manager;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,4 +102,135 @@ pub fn set_github_token(token: String) -> Result<(), String> {
 #[tauri::command]
 pub fn has_github_token() -> bool {
     github_token().is_ok()
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DetectedSetup {
+    pub repo_path: Option<String>,
+    pub age_key_path: Option<String>,
+    pub ssh_dir: Option<String>,
+    pub servers: Vec<ServerConfig>,
+    pub notes: Vec<String>,
+}
+
+fn parse_ssh_config_aliases(text: &str) -> Vec<String> {
+    let mut aliases = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        if let Some(key) = parts.next() {
+            if key.eq_ignore_ascii_case("host") {
+                for alias in parts {
+                    if !alias.contains('*') && !alias.contains('?') && !alias.contains('!') {
+                        aliases.push(alias.to_string());
+                    }
+                }
+            }
+        }
+    }
+    aliases.sort();
+    aliases.dedup();
+    aliases
+}
+
+/// WSL の中から age 鍵・リポジトリ・SSH 設定を探して、初回設定の候補を返す
+#[tauri::command]
+pub fn detect_setup() -> DetectedSetup {
+    let mut found = DetectedSetup {
+        repo_path: None,
+        age_key_path: None,
+        ssh_dir: None,
+        servers: Vec::new(),
+        notes: Vec::new(),
+    };
+
+    let repo_candidates = [
+        "your-repo",
+        "projects/your-repo",
+        "projects/your-repo",
+        "projects/your-repo",
+        "dev/your-repo",
+        "src/your-repo",
+    ];
+
+    for distro in wsl::list_distros() {
+        let Some(home) = wsl::wsl_home(&distro) else {
+            continue;
+        };
+
+        if found.age_key_path.is_none() {
+            let age_unc = wsl::unc_for(&distro, &format!("{home}/.config/sops/age/keys.txt"));
+            if Path::new(&age_unc).exists() {
+                found
+                    .notes
+                    .push(format!("WSL（{distro}）のage鍵を見つけました"));
+                found.age_key_path = Some(age_unc);
+            }
+        }
+
+        if found.repo_path.is_none() {
+            for cand in repo_candidates {
+                let repo_unc = wsl::unc_for(&distro, &format!("{home}/{cand}"));
+                let env_ok = Path::new(&repo_unc)
+                    .join("secrets")
+                    .join("app.sops.env")
+                    .exists();
+                let sops_ok = Path::new(&repo_unc).join(".sops.yaml").exists();
+                if env_ok && sops_ok {
+                    found.notes.push(format!(
+                        "WSL（{distro}）のリポジトリを見つけました: ~/{cand}"
+                    ));
+                    found.repo_path = Some(repo_unc);
+                    break;
+                }
+            }
+        }
+
+        if found.ssh_dir.is_none() {
+            let ssh_unc = wsl::unc_for(&distro, &format!("{home}/.ssh"));
+            if Path::new(&ssh_unc).exists() {
+                found
+                    .notes
+                    .push(format!("WSL（{distro}）のSSHフォルダを見つけました"));
+                found.ssh_dir = Some(ssh_unc.clone());
+                if let Ok(config) = fs::read_to_string(Path::new(&ssh_unc).join("config")) {
+                    for alias in parse_ssh_config_aliases(&config) {
+                        found.servers.push(ServerConfig {
+                            name: alias.clone(),
+                            host: alias,
+                            user: String::new(),
+                            port: 22,
+                            identity_file: String::new(),
+                        });
+                    }
+                    if !found.servers.is_empty() {
+                        found
+                            .notes
+                            .push("ssh config の名前をサーバーとして取り込みました".to_string());
+                    }
+                }
+            }
+        }
+
+        if found.repo_path.is_some() && found.age_key_path.is_some() {
+            break;
+        }
+    }
+
+    if found.age_key_path.is_none() {
+        let default_age = Settings::default().age_key_path;
+        if Path::new(&default_age).exists() {
+            found.age_key_path = Some(default_age);
+        }
+    }
+
+    if found.notes.is_empty() {
+        found
+            .notes
+            .push("自動検出では見つかりませんでした。手動で指定してください".to_string());
+    }
+    found
 }

@@ -3,6 +3,7 @@ mod git;
 mod github;
 mod settings;
 mod ssh;
+mod wsl;
 
 pub fn run() {
     tauri::Builder::default()
@@ -16,6 +17,7 @@ pub fn run() {
             settings::save_settings,
             settings::set_github_token,
             settings::has_github_token,
+            settings::detect_setup,
             env::env_load,
             env::env_save,
             env::env_create_pr,
