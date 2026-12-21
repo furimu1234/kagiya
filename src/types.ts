@@ -6,6 +6,14 @@ export interface ServerConfig {
   identity_file: string;
 }
 
+export interface DetectedSetup {
+  repo_path: string | null;
+  age_key_path: string | null;
+  ssh_dir: string | null;
+  servers: ServerConfig[];
+  notes: string[];
+}
+
 export interface Settings {
   repo_path: string;
   env_file: string;

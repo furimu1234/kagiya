@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   Settings,
+  DetectedSetup,
   EnvLoadResult,
   EnvVar,
   SshKeyInfo,
@@ -15,6 +16,7 @@ export const api = {
   setGithubToken: (token: string) =>
     invoke<void>("set_github_token", { token }),
   hasGithubToken: () => invoke<boolean>("has_github_token"),
+  detectSetup: () => invoke<DetectedSetup>("detect_setup"),
 
   envLoad: () => invoke<EnvLoadResult>("env_load"),
   envSave: (vars: EnvVar[]) => invoke<string[]>("env_save", { vars }),
