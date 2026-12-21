@@ -20,7 +20,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           New-Item -ItemType Directory -Force src-tauri/binaries | Out-Null
-          gh release download --repo getsops/sops --pattern "*windows*amd64*.exe" --dir "$env:RUNNER_TEMP\sopsdl"
+          gh release download v3.13.3 --repo getsops/sops --pattern "sops-v3.13.3.amd64.exe" --dir "$env:RUNNER_TEMP\sopsdl"
           $exe = Get-ChildItem "$env:RUNNER_TEMP\sopsdl" -Filter "*.exe" | Select-Object -First 1
           Copy-Item $exe.FullName "src-tauri/binaries/sops-x86_64-pc-windows-msvc.exe"
           & "src-tauri/binaries/sops-x86_64-pc-windows-msvc.exe" --version
