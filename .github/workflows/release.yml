@@ -1,0 +1,56 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: sops sidecar を取得
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          New-Item -ItemType Directory -Force src-tauri/binaries | Out-Null
+          gh release download --repo getsops/sops --pattern "*windows*amd64*.exe" --dir "$env:RUNNER_TEMP\sopsdl"
+          $exe = Get-ChildItem "$env:RUNNER_TEMP\sopsdl" -Filter "*.exe" | Select-Object -First 1
+          Copy-Item $exe.FullName "src-tauri/binaries/sops-x86_64-pc-windows-msvc.exe"
+          & "src-tauri/binaries/sops-x86_64-pc-windows-msvc.exe" --version
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: 依存関係をインストール
+        run: npm ci
+
+      - name: ビルドしてリリース
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        with:
+          tagName: v__VERSION__
+          releaseName: "kagiya v__VERSION__"
+          releaseBody: |
+            kagiya（鍵屋）のリリースです。
+
+            - インストーラー: `kagiya_*_x64-setup.exe` をダウンロードして実行してください
+            - 既にインストール済みの場合は、アプリが自動で更新を検知します
+          releaseDraft: false
+          prerelease: false
