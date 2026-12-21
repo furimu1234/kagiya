@@ -10,6 +10,7 @@ export interface DetectedSetup {
   repo_path: string | null;
   age_key_path: string | null;
   ssh_dir: string | null;
+  env_files: string[];
   servers: ServerConfig[];
   notes: string[];
 }
@@ -17,6 +18,7 @@ export interface DetectedSetup {
 export interface Settings {
   repo_path: string;
   env_file: string;
+  env_files: string[];
   age_key_path: string;
   ssh_dir: string;
   servers: ServerConfig[];

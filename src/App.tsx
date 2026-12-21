@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { check } from "@tauri-apps/plugin-updater";
+import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
+import { getVersion } from "@tauri-apps/api/app";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api } from "./api";
@@ -21,14 +22,28 @@ function mergeDetected(base: Settings, d: DetectedSetup): Settings {
   for (const sv of d.servers) {
     if (!servers.some((s) => s.name === sv.name)) servers.push(sv);
   }
+  const envFiles = [...(base.env_files ?? [])];
+  for (const f of d.env_files ?? []) {
+    if (!envFiles.includes(f)) envFiles.push(f);
+  }
   return {
     ...base,
     repo_path: base.repo_path || d.repo_path || "",
     age_key_path: d.age_key_path || base.age_key_path,
     ssh_dir: d.ssh_dir || base.ssh_dir,
+    env_files: envFiles,
     servers,
   };
 }
+
+type UpdateState =
+  | { kind: "idle" }
+  | { kind: "checking" }
+  | { kind: "latest" }
+  | { kind: "available"; update: Update }
+  | { kind: "downloading"; version: string; percent: number | null }
+  | { kind: "installing"; version: string }
+  | { kind: "error"; message: string };
 
 function useLog() {
   const [lines, setLines] = useState<string[]>([]);
@@ -42,8 +57,59 @@ function useLog() {
 export default function App() {
   const [tab, setTab] = useState<Tab>("env");
   const [settings, setSettings] = useState<Settings | null>(null);
-  const [updateMsg, setUpdateMsg] = useState<string>("");
+  const [appVersion, setAppVersion] = useState<string>("");
+  const [updateState, setUpdateState] = useState<UpdateState>({ kind: "idle" });
   const { lines, log } = useLog();
+
+  const checkForUpdate = useCallback(
+    async (manual: boolean) => {
+      setUpdateState({ kind: "checking" });
+      try {
+        const update = await check();
+        if (update) {
+          setUpdateState({ kind: "available", update });
+          log(`新しいバージョン ${update.version} があります`);
+        } else {
+          setUpdateState({ kind: "latest" });
+          if (manual) log("最新版です");
+        }
+      } catch (e) {
+        setUpdateState({ kind: "error", message: String(e) });
+        if (manual) log(`アップデート確認に失敗: ${e}`);
+      }
+    },
+    [log],
+  );
+
+  const installUpdate = useCallback(async () => {
+    if (updateState.kind !== "available") return;
+    const update = updateState.update;
+    let downloaded = 0;
+    let total: number | null = null;
+    try {
+      setUpdateState({ kind: "downloading", version: update.version, percent: null });
+      log(`バージョン ${update.version} をダウンロード中…`);
+      await update.downloadAndInstall((event) => {
+        if (event.event === "Started") {
+          total = event.data.contentLength ?? null;
+        } else if (event.event === "Progress") {
+          downloaded += event.data.chunkLength;
+          setUpdateState({
+            kind: "downloading",
+            version: update.version,
+            percent: total ? Math.min(100, Math.round((downloaded / total) * 100)) : null,
+          });
+        } else if (event.event === "Finished") {
+          setUpdateState({ kind: "installing", version: update.version });
+        }
+      });
+      log("更新を適用しました。再起動します");
+      await relaunch();
+    } catch (e) {
+      setUpdateState({ kind: "error", message: String(e) });
+      log(`更新に失敗: ${e}`);
+    }
+  }, [updateState, log]);
 
   useEffect(() => {
     (async () => {
@@ -70,31 +136,9 @@ export default function App() {
         log(`設定の読み込みに失敗: ${e}`);
       }
     })();
-    (async () => {
-      try {
-        const update = await check();
-        if (update) {
-          setUpdateMsg(`新しいバージョン ${update.version} があります`);
-        }
-      } catch {
-        /* offline etc. */
-      }
-    })();
-  }, [log]);
-
-  const installUpdate = async () => {
-    try {
-      const update = await check();
-      if (update) {
-        log(`バージョン ${update.version} をダウンロード中…`);
-        await update.downloadAndInstall();
-        log("更新を適用しました。再起動します");
-        await relaunch();
-      }
-    } catch (e) {
-      log(`更新に失敗: ${e}`);
-    }
-  };
+    getVersion().then(setAppVersion).catch(() => {});
+    checkForUpdate(false);
+  }, [log, checkForUpdate]);
 
   return (
     <div className="app">
@@ -114,11 +158,20 @@ export default function App() {
             設定
           </button>
         </nav>
-        {updateMsg && (
+        {updateState.kind === "available" && (
           <span className="update">
-            {updateMsg}
+            新しいバージョン {updateState.update.version} があります
             <button onClick={installUpdate}>今すぐ更新</button>
           </span>
+        )}
+        {updateState.kind === "downloading" && (
+          <span className="update">
+            {updateState.version} をダウンロード中…
+            {updateState.percent !== null ? ` ${updateState.percent}%` : ""}
+          </span>
+        )}
+        {updateState.kind === "installing" && (
+          <span className="update">{updateState.version} をインストール中…</span>
         )}
       </header>
 
@@ -126,7 +179,15 @@ export default function App() {
         {tab === "env" && <EnvTab settings={settings} log={log} />}
         {tab === "ssh" && <SshTab settings={settings} log={log} />}
         {tab === "settings" && settings && (
-          <SettingsTab settings={settings} setSettings={setSettings} log={log} />
+          <SettingsTab
+            settings={settings}
+            setSettings={setSettings}
+            log={log}
+            appVersion={appVersion}
+            updateState={updateState}
+            onCheckUpdate={() => checkForUpdate(true)}
+            onInstallUpdate={installUpdate}
+          />
         )}
       </main>
 
@@ -139,7 +200,27 @@ export default function App() {
   );
 }
 
+interface EnvFileSnapshot {
+  vars: EnvVar[];
+  original: Map<string, string>;
+  shown: Set<string>;
+  meta: string;
+  prUrl: string;
+}
+
+function snapshotDirty(s: EnvFileSnapshot): boolean {
+  if (s.vars.some((v) => s.original.get(v.name) !== v.value)) return true;
+  return [...s.original.keys()].some((n) => !s.vars.some((v) => v.name === n));
+}
+
 function EnvTab({ settings, log }: { settings: Settings | null; log: (m: string) => void }) {
+  const files =
+    settings?.env_files && settings.env_files.length > 0
+      ? settings.env_files
+      : settings?.env_file
+        ? [settings.env_file]
+        : [];
+  const [selected, setSelected] = useState<string>("");
   const [vars, setVars] = useState<EnvVar[]>([]);
   const [original, setOriginal] = useState<Map<string, string>>(new Map());
   const [shown, setShown] = useState<Set<string>>(new Set());
@@ -148,22 +229,64 @@ function EnvTab({ settings, log }: { settings: Settings | null; log: (m: string)
   const [prUrl, setPrUrl] = useState("");
   const [deploy, setDeploy] = useState<DeployStatus | null>(null);
   const newNameRef = useRef<HTMLInputElement>(null);
+  const cacheRef = useRef<Map<string, EnvFileSnapshot>>(new Map());
 
-  const load = async () => {
+  useEffect(() => {
+    if (files.length > 0 && !files.includes(selected)) {
+      setSelected(files[0]);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [files.join("\n")]);
+
+  const takeSnapshot = (): EnvFileSnapshot => ({ vars, original, shown, meta, prUrl });
+  const applySnapshot = (s: EnvFileSnapshot) => {
+    setVars(s.vars);
+    setOriginal(s.original);
+    setShown(s.shown);
+    setMeta(s.meta);
+    setPrUrl(s.prUrl);
+  };
+
+  const loadFile = async (file: string) => {
     setBusy(true);
     try {
-      const r = await api.envLoad();
-      setVars(r.vars);
-      setOriginal(new Map(r.vars.map((v) => [v.name, v.value])));
-      setMeta(
-        `ブランチ: ${r.branch} / リモート: ${r.remote || "(なし)"}${r.dirty ? " / 未コミットの変更あり" : ""}`,
-      );
-      log(`envを読み込みました（${r.vars.length}変数）`);
+      const r = await api.envLoad(file);
+      const snap: EnvFileSnapshot = {
+        vars: r.vars,
+        original: new Map(r.vars.map((v) => [v.name, v.value])),
+        shown: new Set(),
+        meta: `ブランチ: ${r.branch} / リモート: ${r.remote || "(なし)"}${r.dirty ? " / 未コミットの変更あり" : ""}`,
+        prUrl: cacheRef.current.get(file)?.prUrl ?? "",
+      };
+      cacheRef.current.set(file, snap);
+      applySnapshot(snap);
+      log(`${file} を読み込みました（${r.vars.length}変数）`);
     } catch (e) {
       log(`読み込み失敗: ${e}`);
     } finally {
       setBusy(false);
     }
+  };
+
+  const selectFile = (file: string) => {
+    if (file === selected) return;
+    if (selected) cacheRef.current.set(selected, takeSnapshot());
+    setSelected(file);
+    const cached = cacheRef.current.get(file);
+    if (cached) {
+      applySnapshot(cached);
+    } else {
+      setVars([]);
+      setOriginal(new Map());
+      setShown(new Set());
+      setMeta("");
+      setPrUrl("");
+      loadFile(file);
+    }
+  };
+
+  const load = async () => {
+    if (selected) await loadFile(selected);
   };
 
   const changedNames = vars
@@ -177,9 +300,9 @@ function EnvTab({ settings, log }: { settings: Settings | null; log: (m: string)
   const save = async () => {
     setBusy(true);
     try {
-      const changed = await api.envSave(vars);
-      log(`再暗号化して保存しました（変更: ${changed.join(", ") || "なし"}）`);
-      await load();
+      const changed = await api.envSave(selected, vars);
+      log(`${selected} を再暗号化して保存しました（変更: ${changed.join(", ") || "なし"}）`);
+      await loadFile(selected);
     } catch (e) {
       log(`保存失敗: ${e}`);
     } finally {
@@ -191,8 +314,9 @@ function EnvTab({ settings, log }: { settings: Settings | null; log: (m: string)
     setBusy(true);
     try {
       const url = await api.envCreatePr(
-        "chore(secrets): envを更新（kagiya）",
-        "kagiya（鍵屋）から暗号化envを更新しました。変更した変数名はPRの差分で確認できます（値は暗号化されています）。",
+        selected,
+        `chore(secrets): ${selected}を更新（kagiya）`,
+        `kagiya（鍵屋）から暗号化env（${selected}）を更新しました。変更した変数名はPRの差分で確認できます（値は暗号化されています）。`,
       );
       setPrUrl(url);
       log(`PRを作成しました: ${url}`);
@@ -216,9 +340,32 @@ function EnvTab({ settings, log }: { settings: Settings | null; log: (m: string)
   if (!settings?.repo_path) {
     return <p className="hint">設定タブでリポジトリの場所とage鍵を指定してください。</p>;
   }
+  if (files.length === 0) {
+    return <p className="hint">設定タブで暗号化envファイルを登録してください。</p>;
+  }
+
+  const dirtyFiles = new Set<string>();
+  for (const f of files) {
+    const snap = f === selected ? takeSnapshot() : cacheRef.current.get(f);
+    if (snap && snapshotDirty(snap)) dirtyFiles.add(f);
+  }
 
   return (
     <section>
+      <div className="row">
+        <label className="file-select">
+          envファイル
+          <select value={selected} onChange={(e) => selectFile(e.target.value)} disabled={busy}>
+            {files.map((f) => (
+              <option key={f} value={f}>
+                {dirtyFiles.has(f) ? "● " : ""}
+                {f}
+              </option>
+            ))}
+          </select>
+        </label>
+        <span className="hint">登録や追加は設定タブから（複数登録できます）</span>
+      </div>
       <div className="row">
         <button onClick={load} disabled={busy}>
           envを読み込む
@@ -543,10 +690,18 @@ function SettingsTab({
   settings,
   setSettings,
   log,
+  appVersion,
+  updateState,
+  onCheckUpdate,
+  onInstallUpdate,
 }: {
   settings: Settings;
   setSettings: (s: Settings) => void;
   log: (m: string) => void;
+  appVersion: string;
+  updateState: UpdateState;
+  onCheckUpdate: () => void;
+  onInstallUpdate: () => void;
 }) {
   const [draft, setDraft] = useState<Settings>(settings);
   const [token, setToken] = useState("");
@@ -567,12 +722,54 @@ function SettingsTab({
 
   const save = async () => {
     try {
-      await api.saveSettings(draft);
-      setSettings(draft);
+      const envFiles = draft.env_files.map((f) => f.trim()).filter(Boolean);
+      const next: Settings = {
+        ...draft,
+        env_files: envFiles,
+        env_file: envFiles[0] ?? draft.env_file,
+      };
+      await api.saveSettings(next);
+      setSettings(next);
+      setDraft(next);
       log("設定を保存しました");
     } catch (e) {
       log(`設定保存失敗: ${e}`);
     }
+  };
+
+  const scanEnvFiles = async () => {
+    try {
+      const found = await api.envListFiles();
+      const merged = [...draft.env_files];
+      for (const f of found) {
+        if (!merged.includes(f)) merged.push(f);
+      }
+      setDraft({ ...draft, env_files: merged });
+      log(
+        found.length > 0
+          ? `リポジトリから暗号化envファイルを${found.length}件見つけました。「設定を保存」で確定します`
+          : "リポジトリ内に *.sops.env が見つかりませんでした",
+      );
+    } catch (e) {
+      log(`envファイルの検索に失敗: ${e}`);
+    }
+  };
+
+  const pickEnvFile = async () => {
+    const p = await openDialog({ directory: false, multiple: false });
+    if (typeof p !== "string") return;
+    const norm = (x: string) => x.replace(/\\/g, "/").replace(/\/+$/, "");
+    const repo = norm(draft.repo_path);
+    const picked = norm(p);
+    if (!repo || !picked.toLowerCase().startsWith(repo.toLowerCase() + "/")) {
+      log("リポジトリの中のファイルを選んでください（相対パスで登録します）");
+      return;
+    }
+    const rel = picked.slice(repo.length + 1);
+    if (!draft.env_files.includes(rel)) {
+      setDraft({ ...draft, env_files: [...draft.env_files, rel] });
+    }
+    log(`envファイルを追加しました: ${rel}（「設定を保存」で確定します）`);
   };
 
   const detect = async () => {
@@ -624,13 +821,37 @@ function SettingsTab({
           </button>
         </span>
       </label>
-      <label>
-        暗号化envファイル（リポジトリからの相対パス）
-        <input
-          value={draft.env_file}
-          onChange={(e) => setDraft({ ...draft, env_file: e.target.value })}
-        />
-      </label>
+      <h2>暗号化envファイル（複数登録できます）</h2>
+      <p className="hint">
+        リポジトリからの相対パスで登録します。env編集タブで切り替えて使えます。
+      </p>
+      {draft.env_files.map((f, i) => (
+        <span key={i} className="row">
+          <input
+            value={f}
+            placeholder="secrets/app.sops.env"
+            onChange={(e) => {
+              const env_files = [...draft.env_files];
+              env_files[i] = e.target.value;
+              setDraft({ ...draft, env_files });
+            }}
+          />
+          <button
+            onClick={() =>
+              setDraft({ ...draft, env_files: draft.env_files.filter((_, j) => j !== i) })
+            }
+          >
+            削除
+          </button>
+        </span>
+      ))}
+      <div className="row">
+        <button onClick={() => setDraft({ ...draft, env_files: [...draft.env_files, ""] })}>
+          ファイルパスを追加
+        </button>
+        <button onClick={pickEnvFile}>ファイルを選択して追加</button>
+        <button onClick={scanEnvFiles}>リポジトリから探す</button>
+      </div>
       <label>
         age鍵ファイル（keys.txt）
         <span className="row">
@@ -746,6 +967,57 @@ function SettingsTab({
           設定を保存
         </button>
       </div>
+
+      <h2>アップデート</h2>
+      <p className="hint">現在のバージョン: {appVersion || "…"}</p>
+      <div className="row">
+        <button
+          onClick={onCheckUpdate}
+          disabled={
+            updateState.kind === "checking" ||
+            updateState.kind === "downloading" ||
+            updateState.kind === "installing"
+          }
+        >
+          アップデートを確認
+        </button>
+        {updateState.kind === "checking" && <span className="hint">確認中…</span>}
+        {updateState.kind === "latest" && <span className="hint">最新版です</span>}
+        {updateState.kind === "error" && (
+          <span className="dirty">確認に失敗しました: {updateState.message}</span>
+        )}
+      </div>
+      {updateState.kind === "available" && (
+        <div>
+          <p>
+            新しいバージョン <strong>{updateState.update.version}</strong> があります
+            （現在: {updateState.update.currentVersion}）
+          </p>
+          {updateState.update.body && (
+            <pre className="release-notes">{updateState.update.body}</pre>
+          )}
+          <button className="primary" onClick={onInstallUpdate}>
+            ダウンロードして更新
+          </button>
+        </div>
+      )}
+      {updateState.kind === "downloading" && (
+        <div>
+          <p className="hint">
+            {updateState.version} をダウンロード中…
+            {updateState.percent !== null ? ` ${updateState.percent}%` : ""}
+          </p>
+          <div className="progress">
+            <div
+              className="progress-bar"
+              style={{ width: `${updateState.percent ?? 0}%` }}
+            />
+          </div>
+        </div>
+      )}
+      {updateState.kind === "installing" && (
+        <p className="hint">{updateState.version} をインストール中…完了後に再起動します</p>
+      )}
     </section>
   );
 }

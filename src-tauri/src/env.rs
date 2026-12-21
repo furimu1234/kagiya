@@ -27,8 +27,64 @@ pub struct DeployStatus {
     pub created_at: String,
 }
 
-fn env_file_path(s: &settings::Settings) -> PathBuf {
-    Path::new(&s.repo_path).join(&s.env_file)
+fn env_file_path(s: &settings::Settings, file: &str) -> PathBuf {
+    Path::new(&s.repo_path).join(file)
+}
+
+/// 操作対象のenvファイル（リポジトリ相対パス）を検証して正規化する
+fn resolve_env_file(file: &str) -> Result<String, String> {
+    let f = file.trim().replace('\\', "/");
+    if f.is_empty() {
+        return Err("envファイルが指定されていません".to_string());
+    }
+    if f.starts_with('/') || f.contains(':') {
+        return Err("envファイルはリポジトリからの相対パスで指定してください".to_string());
+    }
+    if f.split('/').any(|c| c == ".." || c.is_empty()) {
+        return Err("envファイルのパスが不正です".to_string());
+    }
+    Ok(f)
+}
+
+/// リポジトリ内から暗号化envファイル（*.sops.env）の候補を探す
+pub fn scan_env_files(repo: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let root = Path::new(repo);
+    let skip = [".git", "node_modules", "target", ".next", "dist"];
+    let is_env = |name: &str| name.ends_with(".sops.env");
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let path = e.path();
+            if path.is_file() && is_env(&name) {
+                found.push(name);
+            } else if path.is_dir()
+                && !skip.contains(&name.as_str())
+                && !name.starts_with(".kagiya-worktree")
+            {
+                if let Ok(sub) = std::fs::read_dir(&path) {
+                    for se in sub.flatten() {
+                        let sname = se.file_name().to_string_lossy().to_string();
+                        if se.path().is_file() && is_env(&sname) {
+                            found.push(format!("{name}/{sname}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+#[tauri::command]
+pub fn env_list_files(app: tauri::AppHandle) -> Result<Vec<String>, String> {
+    let s = settings::load(&app)?;
+    if s.repo_path.is_empty() {
+        return Err("リポジトリの場所が未設定です".to_string());
+    }
+    Ok(scan_env_files(&s.repo_path))
 }
 
 async fn run_sops(
@@ -104,7 +160,11 @@ fn unquote(v: &str) -> String {
     }
 }
 
-async fn decrypt(app: &tauri::AppHandle, s: &settings::Settings) -> Result<Vec<EnvVar>, String> {
+async fn decrypt(
+    app: &tauri::AppHandle,
+    s: &settings::Settings,
+    file: &str,
+) -> Result<Vec<EnvVar>, String> {
     let text = run_sops(
         app,
         s,
@@ -114,7 +174,7 @@ async fn decrypt(app: &tauri::AppHandle, s: &settings::Settings) -> Result<Vec<E
             "dotenv",
             "--output-type",
             "dotenv",
-            &s.env_file,
+            file,
         ],
     )
     .await?;
@@ -122,12 +182,13 @@ async fn decrypt(app: &tauri::AppHandle, s: &settings::Settings) -> Result<Vec<E
 }
 
 #[tauri::command]
-pub async fn env_load(app: tauri::AppHandle) -> Result<EnvLoadResult, String> {
+pub async fn env_load(app: tauri::AppHandle, file: String) -> Result<EnvLoadResult, String> {
     let s = settings::load(&app)?;
     if s.repo_path.is_empty() {
         return Err("リポジトリの場所が未設定です".to_string());
     }
-    let vars = decrypt(&app, &s).await?;
+    let file = resolve_env_file(&file)?;
+    let vars = decrypt(&app, &s, &file).await?;
     let branch = git::run_git(&s.repo_path, &["branch", "--show-current"])
         .unwrap_or_default()
         .trim()
@@ -146,9 +207,14 @@ pub async fn env_load(app: tauri::AppHandle) -> Result<EnvLoadResult, String> {
 }
 
 #[tauri::command]
-pub async fn env_save(app: tauri::AppHandle, vars: Vec<EnvVar>) -> Result<Vec<String>, String> {
+pub async fn env_save(
+    app: tauri::AppHandle,
+    file: String,
+    vars: Vec<EnvVar>,
+) -> Result<Vec<String>, String> {
     let s = settings::load(&app)?;
-    let current = decrypt(&app, &s).await?;
+    let file = resolve_env_file(&file)?;
+    let current = decrypt(&app, &s, &file).await?;
     let current_map: HashMap<&str, &str> = current
         .iter()
         .map(|v| (v.name.as_str(), v.value.as_str()))
@@ -178,14 +244,14 @@ pub async fn env_save(app: tauri::AppHandle, vars: Vec<EnvVar>) -> Result<Vec<St
                 "--output-type",
                 "dotenv",
                 "--filename-override",
-                &s.env_file,
+                &file,
                 tmp_name,
             ],
         )
         .await;
         let _ = std::fs::remove_file(&tmp_path);
         let enc = enc?;
-        std::fs::write(env_file_path(&s), enc)
+        std::fs::write(env_file_path(&s, &file), enc)
             .map_err(|e| format!("暗号化ファイルを書けません: {e}"))?;
         for v in &vars {
             if current_map.get(v.name.as_str()) != Some(&v.value.as_str()) {
@@ -203,7 +269,7 @@ pub async fn env_save(app: tauri::AppHandle, vars: Vec<EnvVar>) -> Result<Vec<St
                 let json_val = serde_json::to_string(&v.value)
                     .map_err(|e| format!("値を変換できません: {e}"))?;
                 let path = format!("[\"{}\"]", v.name);
-                run_sops(&app, &s, &["set", &s.env_file, &path, &json_val]).await?;
+                run_sops(&app, &s, &["set", &file, &path, &json_val]).await?;
                 changed.push(v.name.clone());
             }
         }
@@ -230,11 +296,13 @@ fn quote_value(v: &str) -> String {
 #[tauri::command]
 pub async fn env_create_pr(
     app: tauri::AppHandle,
+    file: String,
     title: String,
     body: String,
 ) -> Result<String, String> {
     let s = settings::load(&app)?;
-    git::create_pr(&s, &title, &body).await
+    let file = resolve_env_file(&file)?;
+    git::create_pr(&s, &file, &title, &body).await
 }
 
 #[tauri::command]

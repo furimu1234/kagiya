@@ -18,10 +18,12 @@ export const api = {
   hasGithubToken: () => invoke<boolean>("has_github_token"),
   detectSetup: () => invoke<DetectedSetup>("detect_setup"),
 
-  envLoad: () => invoke<EnvLoadResult>("env_load"),
-  envSave: (vars: EnvVar[]) => invoke<string[]>("env_save", { vars }),
-  envCreatePr: (title: string, body: string) =>
-    invoke<string>("env_create_pr", { title, body }),
+  envListFiles: () => invoke<string[]>("env_list_files"),
+  envLoad: (file: string) => invoke<EnvLoadResult>("env_load", { file }),
+  envSave: (file: string, vars: EnvVar[]) =>
+    invoke<string[]>("env_save", { file, vars }),
+  envCreatePr: (file: string, title: string, body: string) =>
+    invoke<string>("env_create_pr", { file, title, body }),
   deployStatus: () => invoke<DeployStatus>("deploy_status"),
 
   sshListKeys: () => invoke<SshKeyInfo[]>("ssh_list_keys"),
