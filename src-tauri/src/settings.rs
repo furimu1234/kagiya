@@ -193,16 +193,43 @@ pub fn get_settings(app: tauri::AppHandle) -> Result<Settings, String> {
     load(&app)
 }
 
+/// 古い設定オブジェクトによる上書きから、保存済みの値を守る。
+/// 画面側の状態が古いまま保存されても、vaultのURLやトンネル設定などが
+/// 空欄・既定値で消えないようにする（意図的な全削除は設定ファイル直接編集で）。
+fn merge_preserve(existing: &Settings, incoming: &mut Settings) {
+    if incoming.vault_url.trim().is_empty() && !existing.vault_url.trim().is_empty() {
+        incoming.vault_url = existing.vault_url.clone();
+    }
+    if incoming.tunnel == TunnelConfig::default() && existing.tunnel != TunnelConfig::default() {
+        incoming.tunnel = existing.tunnel.clone();
+    }
+    if incoming.age_key_path.trim().is_empty() && !existing.age_key_path.trim().is_empty() {
+        incoming.age_key_path = existing.age_key_path.clone();
+    }
+    if incoming.ssh_dir.trim().is_empty() && !existing.ssh_dir.trim().is_empty() {
+        incoming.ssh_dir = existing.ssh_dir.clone();
+    }
+}
+
 #[tauri::command]
-pub fn save_settings(app: tauri::AppHandle, mut settings: Settings) -> Result<(), String> {
+pub fn save_settings(app: tauri::AppHandle, mut settings: Settings) -> Result<Settings, String> {
+    // 保存済みの値を読み、古い画面状態による空欄上書きを防ぐ
+    if let Ok(existing) = load(&app) {
+        merge_preserve(&existing, &mut settings);
+    }
     normalize(&mut settings);
     let path = settings_path(&app)?;
     let text = serde_json::to_string_pretty(&settings)
         .map_err(|e| format!("設定を変換できません: {e}"))?;
-    fs::write(&path, text).map_err(|e| format!("設定を保存できません: {e}"))?;
+    // 一時ファイルへ書いてから置き換え、書き込み途中の破損を防ぐ
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, &text).map_err(|e| format!("設定を保存できません: {e}"))?;
+    fs::rename(&tmp, &path).map_err(|e| format!("設定を保存できません: {e}"))?;
+    // 読み戻して、保存内容がそのまま読めることを確認する
+    let saved = load(&app)?;
     // トンネル設定の変更（有効化・接続先変更・無効化）を即座に反映する
     crate::tunnel::reconcile_async(&app);
-    Ok(())
+    Ok(saved)
 }
 
 const KEYRING_SERVICE: &str = "kagiya";
@@ -452,5 +479,44 @@ mod tests {
         };
         normalize(&mut s);
         assert_eq!(s.env_file_paths.len(), 1);
+    }
+
+    #[test]
+    fn stale_save_preserves_vault_url_and_tunnel() {
+        // 保存済み: URLとトンネル設定あり
+        let existing = Settings {
+            vault_url: "https://vault.example.com".to_string(),
+            tunnel: TunnelConfig {
+                enabled: true,
+                host: "server.example.com".to_string(),
+                ..TunnelConfig::default()
+            },
+            ..Settings::default()
+        };
+        // 古い画面状態からの保存: URL空欄・トンネル既定値
+        let mut incoming = Settings::default();
+        merge_preserve(&existing, &mut incoming);
+        assert_eq!(incoming.vault_url, "https://vault.example.com");
+        assert!(incoming.tunnel.enabled);
+        assert_eq!(incoming.tunnel.host, "server.example.com");
+    }
+
+    #[test]
+    fn settings_roundtrip_keeps_vault_url() {
+        // URL入力→保存→再起動（読み込み）の両経路でURLが保持されること
+        let s = Settings {
+            vault_url: "https://vault.example.com".to_string(),
+            ..Settings::default()
+        };
+        let text = serde_json::to_string(&s).unwrap();
+        let loaded: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(loaded.vault_url, "https://vault.example.com");
+        // 新しいURLで上書き保存した場合は新しい値になる
+        let mut incoming = Settings {
+            vault_url: "https://other.example.com".to_string(),
+            ..Settings::default()
+        };
+        merge_preserve(&loaded, &mut incoming);
+        assert_eq!(incoming.vault_url, "https://other.example.com");
     }
 }

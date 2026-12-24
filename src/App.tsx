@@ -168,8 +168,7 @@ export default function App() {
             const d = await api.detectSetup();
             const merged = mergeDetected(s, d);
             if (merged.env_file_paths.length > 0) {
-              await api.saveSettings(merged);
-              setSettings(merged);
+              setSettings(await api.saveSettings(merged));
               for (const n of d.notes) log(n);
               log("設定を自動検出しました。env編集で確認してください");
               return;
@@ -392,9 +391,9 @@ function EnvTab({
   };
 
   const persistFiles = async (nextFiles: string[]) => {
-    const next: Settings = { ...settings, env_file_paths: nextFiles };
-    await api.saveSettings(next);
-    setSettings(next);
+    const latest = await api.getSettings().catch(() => settings);
+    const next: Settings = { ...latest, env_file_paths: nextFiles };
+    setSettings(await api.saveSettings(next));
   };
 
   const addFile = async (path: string) => {
@@ -463,9 +462,9 @@ function EnvTab({
   const detect = async () => {
     try {
       const d = await api.detectSetup();
-      const merged = mergeDetected(settings, d);
-      await api.saveSettings(merged);
-      setSettings(merged);
+      const latest = await api.getSettings().catch(() => settings);
+      const merged = mergeDetected(latest, d);
+      setSettings(await api.saveSettings(merged));
       for (const n of d.notes) log(n);
     } catch (e) {
       log(`自動検出に失敗: ${e}`);
@@ -1262,6 +1261,16 @@ function SettingsScreen({
   const [vaultClientId, setVaultClientId] = useState("");
   const [vaultClientSecret, setVaultClientSecret] = useState("");
   const [hasVaultApiKey, setHasVaultApiKey] = useState(false);
+  const [hasRevealPassword, setHasRevealPassword] = useState(false);
+  const [revealCurrent, setRevealCurrent] = useState("");
+  const [revealNew, setRevealNew] = useState("");
+  const [revealConfirm, setRevealConfirm] = useState("");
+  const [revealInput, setRevealInput] = useState("");
+  const [showClientSecret, setShowClientSecret] = useState(false);
+  const [filledFromVault, setFilledFromVault] = useState(false);
+  const [revealModalOpen, setRevealModalOpen] = useState(false);
+  const [revealError, setRevealError] = useState("");
+  const draftTouched = useRef(false);
 
   useEffect(() => {
     api.hasGithubToken().then(setHasToken).catch(() => setHasToken(false));
@@ -1269,7 +1278,91 @@ function SettingsScreen({
       .vaultStatus()
       .then((s) => setHasVaultApiKey(s.has_api_key))
       .catch(() => setHasVaultApiKey(false));
+    api.vaultRevealPasswordStatus().then(setHasRevealPassword).catch(() => {});
+    // 保存済みの最新設定を読み直す（URL等が欄に表示されるように）
+    api
+      .getSettings()
+      .then((s) => {
+        setSettings(s);
+        if (!draftTouched.current) setDraft(s);
+      })
+      .catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // カテゴリーを離れたら表示中の秘密を伏せ字に戻す
+  useEffect(() => {
+    if (category !== "vault") {
+      setRevealInput("");
+      setRevealModalOpen(false);
+      setRevealError("");
+    }
+  }, [category]);
+
+  const copySecret = async (label: string, value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      log(`${label}をコピーしました（30秒後にクリップボードから消します）`);
+      setTimeout(async () => {
+        try {
+          const cur = await navigator.clipboard.readText();
+          if (cur === value) await navigator.clipboard.writeText("");
+        } catch {
+          /* 読み取り不可の場合はそのまま */
+        }
+      }, 30 * 1000);
+    } catch (e) {
+      log(`コピー失敗: ${e}`);
+    }
+  };
+
+  const saveRevealPassword = async () => {
+    if (revealNew !== revealConfirm) {
+      setRevealError("確認入力が一致しません");
+      return;
+    }
+    try {
+      await api.vaultSetRevealPassword(
+        hasRevealPassword ? revealCurrent : null,
+        revealNew,
+      );
+      setHasRevealPassword(true);
+      setRevealCurrent("");
+      setRevealNew("");
+      setRevealConfirm("");
+      setRevealError("");
+      log("呼び出し用パスワードを登録しました");
+    } catch (e) {
+      setRevealError(String(e));
+    }
+  };
+
+  const closeRevealModal = () => {
+    setRevealModalOpen(false);
+    setRevealInput("");
+    setRevealCurrent("");
+    setRevealNew("");
+    setRevealConfirm("");
+    setRevealError("");
+  };
+
+  const revealApiKey = async () => {
+    try {
+      const key = await api.vaultGetApiKey(revealInput);
+      // 別表示ではなく、入力欄へそのまま入れる。保存するまでは未保存状態
+      setVaultClientId(key.client_id);
+      setVaultClientSecret(key.client_secret);
+      setShowClientSecret(false);
+      setFilledFromVault(true);
+      draftTouched.current = true;
+      setRevealInput("");
+      setRevealError("");
+      setRevealModalOpen(false);
+      log("保存済みの接続情報を入力欄へ入れました。「個人APIキーを保存」で上書き保存できます");
+    } catch (e) {
+      setRevealError(String(e));
+    }
+  };
 
   const pickDir = async (apply: (p: string) => void) => {
     const p = await openDialog({ directory: true, multiple: false });
@@ -1282,8 +1375,9 @@ function SettingsScreen({
 
   const save = async () => {
     try {
-      await api.saveSettings(draft);
-      setSettings(draft);
+      const saved = await api.saveSettings(draft);
+      setSettings(saved);
+      setDraft(saved);
       log("設定を保存しました");
     } catch (e) {
       log(`設定保存失敗: ${e}`);
@@ -1314,11 +1408,14 @@ function SettingsScreen({
 
   const saveVaultApiKey = async () => {
     try {
-      await api.saveSettings(draft);
-      setSettings(draft);
+      const saved = await api.saveSettings(draft);
+      setSettings(saved);
+      setDraft(saved);
       await api.vaultSetApiKey(vaultClientId, vaultClientSecret);
       setVaultClientId("");
       setVaultClientSecret("");
+      setFilledFromVault(false);
+      setShowClientSecret(false);
       setHasVaultApiKey(true);
       log("vaultの個人APIキーをOSの資格情報ストアへ保存しました");
     } catch (e) {
@@ -1391,7 +1488,7 @@ function SettingsScreen({
       </aside>
       <div className="content">
         <main>
-          <section className="settings">
+          <section className="settings" onChange={() => { draftTouched.current = true; }}>
             {category === "general" && (
               <>
             <div className="row">
@@ -1487,21 +1584,30 @@ function SettingsScreen({
               {hasVaultApiKey && (
                 <span className="hint">（保存済み。再入力して保存すると上書きします）</span>
               )}
-              <input
-                value={vaultClientId}
-                onChange={(e) => setVaultClientId(e.target.value)}
-                placeholder={
-                  hasVaultApiKey
-                    ? "保存済み（変更する場合のみ再入力）"
-                    : "user.xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
-                }
-              />
+              <span className="row">
+                <input
+                  value={vaultClientId}
+                  onChange={(e) => setVaultClientId(e.target.value)}
+                  placeholder={
+                    hasVaultApiKey
+                      ? "保存済み（変更する場合のみ再入力）"
+                      : "user.xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+                  }
+                  style={{ flex: 1 }}
+                />
+                <button
+                  onClick={() => copySecret("client_id", vaultClientId)}
+                  disabled={!vaultClientId}
+                >
+                  コピー
+                </button>
+              </span>
             </label>
             <label>
               個人APIキー client_secret
               <span className="row">
                 <input
-                  type="password"
+                  type={showClientSecret ? "text" : "password"}
                   value={vaultClientSecret}
                   onChange={(e) => setVaultClientSecret(e.target.value)}
                   placeholder={
@@ -1512,6 +1618,18 @@ function SettingsScreen({
                   style={{ flex: 1 }}
                 />
                 <button
+                  onClick={() => setShowClientSecret(!showClientSecret)}
+                  disabled={!vaultClientSecret}
+                >
+                  {showClientSecret ? "隠す" : "表示"}
+                </button>
+                <button
+                  onClick={() => copySecret("client_secret", vaultClientSecret)}
+                  disabled={!vaultClientSecret}
+                >
+                  コピー
+                </button>
+                <button
                   onClick={saveVaultApiKey}
                   disabled={!vaultClientId || !vaultClientSecret}
                 >
@@ -1519,6 +1637,156 @@ function SettingsScreen({
                 </button>
               </span>
             </label>
+
+            {filledFromVault && (
+              <p className="dirty">
+                ● 呼び出した接続情報が入力欄に入っています（未保存）。
+                「個人APIキーを保存」を押すと保存済みの値を上書きします。
+              </p>
+            )}
+            <h2>保存済みの接続先を確認</h2>
+            <p className="hint">
+              呼び出し用パスワードを登録すると、そのパスワードを入力したときだけ
+              保存済みのclient_id／client_secretを入力欄へ呼び出せます。
+              パスワード自体は平文保存されません。
+              忘れた場合は、client_id／client_secretを再入力して上書き登録してください。
+              {hasRevealPassword ? "（呼び出し用パスワード登録済み）" : "（未登録）"}
+            </p>
+            <div className="row">
+              <button
+                className="primary"
+                onClick={() => {
+                  setRevealError("");
+                  setRevealModalOpen(true);
+                }}
+              >
+                保存済みの接続情報を呼び出す
+              </button>
+            </div>
+            {revealModalOpen && (
+              <div className="modal-overlay" onClick={closeRevealModal}>
+                <div className="modal" onClick={(e) => e.stopPropagation()}>
+                  <div className="settings-head">
+                    <h2>保存済みの接続情報</h2>
+                    <button
+                      className="settings-close"
+                      onClick={closeRevealModal}
+                      aria-label="閉じる"
+                      title="閉じる"
+                    >
+                      ×
+                    </button>
+                  </div>
+                  {revealError && <p className="dirty">{revealError}</p>}
+                  {!hasRevealPassword && (
+                    <>
+                      <p className="hint">
+                        まず呼び出し用パスワードを登録してください（8文字以上）。
+                        次回からはこのパスワードで接続情報を呼び出せます。
+                      </p>
+                      <label>
+                        呼び出し用パスワード
+                        <input
+                          type="password"
+                          value={revealNew}
+                          onChange={(e) => setRevealNew(e.target.value)}
+                          placeholder="新しいパスワード"
+                          autoFocus
+                        />
+                      </label>
+                      <label>
+                        確認入力
+                        <input
+                          type="password"
+                          value={revealConfirm}
+                          onChange={(e) => setRevealConfirm(e.target.value)}
+                          placeholder="もう一度入力"
+                        />
+                      </label>
+                      <div className="row">
+                        <button
+                          className="primary"
+                          onClick={saveRevealPassword}
+                          disabled={!revealNew || !revealConfirm}
+                        >
+                          登録する
+                        </button>
+                        <button onClick={closeRevealModal}>やめる</button>
+                      </div>
+                    </>
+                  )}
+                  {hasRevealPassword && (
+                    <>
+                      <p className="hint">
+                        呼び出し用パスワードを入力すると、保存済みのclient_id・client_secretを
+                        入力欄へ入れます。
+                      </p>
+                      <label>
+                        呼び出し用パスワード
+                        <input
+                          type="password"
+                          value={revealInput}
+                          onChange={(e) => setRevealInput(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" && revealInput) revealApiKey();
+                          }}
+                          placeholder="呼び出し用パスワード"
+                          autoFocus
+                        />
+                      </label>
+                      <div className="row">
+                        <button
+                          className="primary"
+                          onClick={revealApiKey}
+                          disabled={!revealInput}
+                        >
+                          入力欄へ入れる
+                        </button>
+                        <button onClick={closeRevealModal}>やめる</button>
+                      </div>
+                      <details>
+                        <summary>呼び出し用パスワードを変更する</summary>
+                        <label>
+                          現在のパスワード
+                          <input
+                            type="password"
+                            value={revealCurrent}
+                            onChange={(e) => setRevealCurrent(e.target.value)}
+                            placeholder="現在のパスワード"
+                          />
+                        </label>
+                        <label>
+                          新しいパスワード（8文字以上）
+                          <input
+                            type="password"
+                            value={revealNew}
+                            onChange={(e) => setRevealNew(e.target.value)}
+                            placeholder="新しいパスワード"
+                          />
+                        </label>
+                        <label>
+                          確認入力
+                          <input
+                            type="password"
+                            value={revealConfirm}
+                            onChange={(e) => setRevealConfirm(e.target.value)}
+                            placeholder="もう一度入力"
+                          />
+                        </label>
+                        <div className="row">
+                          <button
+                            onClick={saveRevealPassword}
+                            disabled={!revealCurrent || !revealNew || !revealConfirm}
+                          >
+                            変更する
+                          </button>
+                        </div>
+                      </details>
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
 
               </>
             )}
@@ -1610,8 +1878,9 @@ function SettingsScreen({
             <TunnelStatusView
               log={log}
               onStart={async () => {
-                await api.saveSettings(draft);
-                setSettings(draft);
+                const saved = await api.saveSettings(draft);
+                setSettings(saved);
+                setDraft(saved);
               }}
             />
 
