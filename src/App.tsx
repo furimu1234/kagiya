@@ -814,6 +814,9 @@ function VaultTab({
   const [showPassword, setShowPassword] = useState(false);
   const [notes, setNotes] = useState("");
   const [duplicates, setDuplicates] = useState<VaultDuplicate[] | null>(null);
+  const [connectResult, setConnectResult] = useState<
+    { kind: "running" | "success" | "error"; text: string } | null
+  >(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -829,13 +832,23 @@ function VaultTab({
 
   const connect = async () => {
     setBusy(true);
+    setConnectResult({
+      kind: "running",
+      text: "接続テスト実行中…（ログイン・unlock・sync）",
+    });
     try {
       const msg = await api.vaultConnect(masterPassword);
       setMasterPassword("");
       log(msg);
       await refresh();
+      setConnectResult({
+        kind: "success",
+        text: "接続できました（ログイン・unlock・sync完了）。unlock済みです。ログイン項目を登録できます。",
+      });
     } catch (e) {
       log(`vault接続失敗: ${e}`);
+      setConnectResult({ kind: "error", text: `接続できませんでした: ${e}` });
+      await refresh();
     } finally {
       setBusy(false);
     }
@@ -844,6 +857,7 @@ function VaultTab({
   const lock = async () => {
     try {
       await api.vaultLock();
+      setConnectResult(null);
       log("vaultをロックしました");
       await refresh();
     } catch (e) {
@@ -905,6 +919,16 @@ function VaultTab({
         {status?.unlocked ? " / unlock済み" : " / ロック中"}
       </p>
       <TunnelStatusView log={log} />
+      {connectResult && (
+        <p className={`connect-result ${connectResult.kind}`} role="status">
+          {connectResult.kind === "success"
+            ? "✓ "
+            : connectResult.kind === "error"
+              ? "✕ "
+              : "… "}
+          {connectResult.text}
+        </p>
+      )}
       {!status?.unlocked ? (
         <span className="row">
           <input
@@ -915,7 +939,7 @@ function VaultTab({
             style={{ flex: 1 }}
           />
           <button className="primary" onClick={connect} disabled={busy || !masterPassword}>
-            接続テスト（ログイン・unlock・sync）
+            {busy ? "接続テスト実行中…" : "接続テスト（ログイン・unlock・sync）"}
           </button>
         </span>
       ) : (

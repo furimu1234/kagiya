@@ -1,6 +1,6 @@
 [package]
 name = "kagiya"
-version = "0.3.4"
+version = "0.3.5"
 description = "鍵屋 — sops暗号化envの編集、SSH鍵管理、vaultへのログイン項目登録のためのローカルGUI"
 authors = ["furimu1234"]
 edition = "2021"
@@ -26,3 +26,6 @@ ssh-key = { version = "0.6", features = ["ed25519", "std"] }
 rand = "0.8"
 keyring = "2"
 argon2 = "0.5"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects"] }

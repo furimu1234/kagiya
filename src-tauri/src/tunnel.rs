@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 // SSHトンネル（LocalForward）の自動接続。
 // アプリ起動中だけシステムのsshでトンネルを張り、終了時に子プロセスを止める。
-// 既にローカルポートへ接続できる場合（手動トンネル等）はエラーにせず「既に接続可能」とする。
+// 既にローカルポートへ接続できる場合は、kagiyaの残存プロセスなら張り直し、それ以外は「既存の接続を使用中（kagiya管理外）」とする。
+// 子プロセスはWindowsのJob Object（KILL_ON_JOB_CLOSE）に入れ、アプリ終了・アップデート再起動で残らないようにする。
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TunnelStatus {
@@ -188,6 +189,146 @@ fn backoff_secs(retry_count: u32) -> u64 {
     (5u64 << shift).min(60)
 }
 
+
+fn external_message(cfg: &TunnelConfig) -> String {
+    format!(
+        "既存の接続を使用中（kagiya管理外）: ローカルポート{}へ既に接続できます。手動トンネル等のためkagiyaでは開始・停止を管理しません",
+        cfg.local_port
+    )
+}
+
+/// 現在の状態が「既存の接続を使用中（kagiya管理外）」かどうか
+pub fn is_external() -> bool {
+    inner()
+        .lock()
+        .map(|g| g.state == "external" && g.child.is_none())
+        .unwrap_or(false)
+}
+
+/// sshコマンドラインがkagiyaが張ったトンネルのものかどうか。
+/// 転送指定・宛先に加え、kagiya固有のオプション（BatchMode / ExitOnForwardFailure）まで一致した場合だけ真とする。
+fn command_line_matches(cmdline: &str, cfg: &TunnelConfig) -> bool {
+    let spec = format!(
+        "127.0.0.1:{}:{}:{}",
+        cfg.local_port,
+        cfg.remote_host.trim(),
+        cfg.remote_port
+    );
+    let user = cfg.user.trim();
+    let dest = if user.is_empty() {
+        cfg.host.trim().to_string()
+    } else {
+        format!("{}@{}", user, cfg.host.trim())
+    };
+    cmdline.contains(&spec)
+        && cmdline.contains("BatchMode=yes")
+        && cmdline.contains("ExitOnForwardFailure=yes")
+        && cmdline.split_whitespace().any(|tok| tok.trim_matches('"') == dest)
+}
+
+/// kagiyaの残存sshプロセス（前回終了時に残ったもの）を止めて張り直せるようにする。
+/// 止めた場合はtrue。判定できない・該当なしの場合はfalse（既存接続として扱う）。
+#[cfg(windows)]
+fn reclaim_orphan(cfg: &TunnelConfig) -> bool {
+    let mut cmd = Command::new("powershell");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "Get-CimInstance Win32_Process -Filter \"Name='ssh.exe'\" | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    wsl::no_window(&mut cmd);
+    let Ok(out) = cmd.output() else { return false };
+    if !out.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text.trim()) else {
+        return false;
+    };
+    let items: Vec<&serde_json::Value> = match &value {
+        serde_json::Value::Array(a) => a.iter().collect(),
+        serde_json::Value::Object(_) => vec![&value],
+        _ => return false,
+    };
+    let mut killed = false;
+    for item in items {
+        let cmdline = item.get("CommandLine").and_then(|v| v.as_str()).unwrap_or("");
+        let pid = item.get("ProcessId").and_then(|v| v.as_u64());
+        if let (true, Some(pid)) = (command_line_matches(cmdline, cfg), pid) {
+            let mut kill = Command::new("taskkill");
+            kill.args(["/PID", &pid.to_string(), "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            wsl::no_window(&mut kill);
+            if kill.status().map(|s| s.success()).unwrap_or(false) {
+                killed = true;
+            }
+        }
+    }
+    if killed {
+        // ポートが空くまで少し待つ
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && port_reachable(cfg.local_port) {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    killed && !port_reachable(cfg.local_port)
+}
+
+#[cfg(not(windows))]
+fn reclaim_orphan(_cfg: &TunnelConfig) -> bool {
+    false
+}
+
+/// 子プロセスをJob Object（KILL_ON_JOB_CLOSE）へ入れる。
+/// アプリが終了・強制終了・アップデート再起動しても、sshだけが残らない。
+#[cfg(windows)]
+fn assign_to_job(child: &Child) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    static JOB: OnceLock<usize> = OnceLock::new();
+    let job = *JOB.get_or_init(|| unsafe {
+        let handle = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+        if handle.is_null() {
+            return 0;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(
+            handle,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if ok == 0 {
+            return 0;
+        }
+        // ハンドルは意図的に閉じない。プロセス終了時にOSが閉じ、子も一緒に終了する
+        handle as usize
+    });
+    if job != 0 {
+        unsafe {
+            let _ = AssignProcessToJobObject(
+                job as HANDLE,
+                child.as_raw_handle() as HANDLE,
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn assign_to_job(_child: &Child) {}
+
 fn spawn_ssh(cfg: &TunnelConfig) -> Result<(Child, Arc<Mutex<VecDeque<String>>>), String> {
     let mut cmd = Command::new("ssh");
     cmd.args(build_args(cfg))
@@ -198,6 +339,7 @@ fn spawn_ssh(cfg: &TunnelConfig) -> Result<(Child, Arc<Mutex<VecDeque<String>>>)
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("sshを起動できません（Windows OpenSSHが入っているか確認してください）: {e}"))?;
+    assign_to_job(&child);
     let tail = Arc::new(Mutex::new(VecDeque::new()));
     if let Some(stderr) = child.stderr.take() {
         let tail2 = Arc::clone(&tail);
@@ -306,15 +448,12 @@ fn spawn_supervisor(generation: u64) {
                 return;
             }
         }
-        // 再試行。既にポートへ届くなら外部トンネルとして扱う
-        if port_reachable(cfg.local_port) {
+        // 再試行。残存プロセスなら張り直し、既にポートへ届くなら外部トンネルとして扱う
+        if port_reachable(cfg.local_port) && !reclaim_orphan(&cfg) {
             if let Ok(mut g) = inner().lock() {
                 if g.generation == generation && g.desired && g.child.is_none() {
                     g.state = "external".to_string();
-                    g.message = format!(
-                        "ローカルポート{}へ既に接続できます（手動トンネル等）。kagiyaでは管理しません",
-                        cfg.local_port
-                    );
+                    g.message = external_message(&cfg);
                     g.retry_count = 0;
                 }
             }
@@ -370,6 +509,17 @@ fn reconcile(cfg: &TunnelConfig, manual: bool, wait: bool) -> TunnelStatus {
         }
     }
 
+    // 前回終了時に残ったkagiyaのsshがポートを掴んでいる場合は止めて張り直す
+    if port_reachable(cfg.local_port) {
+        let has_child = inner()
+            .lock()
+            .map(|g| g.child.is_some())
+            .unwrap_or(false);
+        if !has_child {
+            reclaim_orphan(cfg);
+        }
+    }
+
     let generation = {
         let Ok(mut g) = inner().lock() else {
             return TunnelStatus {
@@ -411,10 +561,7 @@ fn reconcile(cfg: &TunnelConfig, manual: bool, wait: bool) -> TunnelStatus {
         // 手動トンネル等で既に届く場合はエラーにしない
         if port_reachable(cfg.local_port) {
             g.state = "external".to_string();
-            g.message = format!(
-                "ローカルポート{}へ既に接続できます（手動トンネル等）。kagiyaでは管理しません",
-                cfg.local_port
-            );
+            g.message = external_message(&cfg);
             g.retry_count = 0;
             let gen = g.generation;
             drop(g);
@@ -574,10 +721,7 @@ pub fn tunnel_stop(app: tauri::AppHandle) -> Result<TunnelStatus, String> {
         // 外部で張られたトンネルはkagiyaでは止められない
         if let Ok(mut g) = inner().lock() {
             g.state = "external".to_string();
-            g.message = format!(
-                "ローカルポート{}へ既に接続できます（手動トンネル等）。kagiyaでは管理しません",
-                cfg.local_port
-            );
+            g.message = external_message(&cfg);
         }
     }
     Ok(current_status(&cfg))
@@ -648,6 +792,19 @@ mod tests {
     fn classify_auth_failure() {
         let msg = classify_error("you@server.example.com: Permission denied (publickey).", &cfg());
         assert!(msg.contains("パスフレーズ"));
+    }
+
+    #[test]
+    fn command_line_matches_only_kagiya_tunnel() {
+        let c = cfg();
+        let ours = "ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes -L 127.0.0.1:443:127.0.0.1:8443 you@server.example.com";
+        assert!(command_line_matches(ours, &c));
+        // 手動トンネル（固有オプションなし）は対象にしない
+        let manual = "ssh -N -L 127.0.0.1:443:127.0.0.1:8443 you@server.example.com";
+        assert!(!command_line_matches(manual, &c));
+        // 転送先が違うものは対象にしない
+        let other = "ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes -L 127.0.0.1:443:127.0.0.1:8080 you@server.example.com";
+        assert!(!command_line_matches(other, &c));
     }
 
     #[test]

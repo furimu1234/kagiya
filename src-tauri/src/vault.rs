@@ -260,6 +260,23 @@ pub fn vault_get_api_key(reveal_password: String) -> Result<VaultApiKey, String>
     })
 }
 
+
+/// vault接続エラーの案内。既存トンネル（kagiya管理外）使用中のTLS失敗は向き先違いの可能性を添える。
+fn connect_error(context: &str, detail: &str) -> String {
+    let lower = detail.to_lowercase();
+    let tls = lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("eproto")
+        || lower.contains("certificate");
+    if tls && crate::tunnel::is_external() {
+        format!(
+            "{context}: {detail}\n既存の接続（kagiya管理外のトンネル）を使用中のため、そのトンネルの向き先がvaultのTLS受け口と違う可能性があります。手動トンネルを止めてkagiyaに張り直させるか、向き先を確認してください"
+        )
+    } else {
+        format!("{context}: {detail}")
+    }
+}
+
 /// 接続テスト: サーバー設定 → APIキーでログイン → マスターパスワードでunlock → sync
 #[tauri::command]
 pub fn vault_connect(app: tauri::AppHandle, master_password: String) -> Result<String, String> {
@@ -297,7 +314,7 @@ pub fn vault_connect(app: tauri::AppHandle, master_password: String) -> Result<S
     }
     let out = run_bw(&app, &["config", "server", url], &[], None)?;
     if !out.success {
-        return Err(format!("サーバー設定に失敗しました: {}", out.stderr));
+        return Err(connect_error("サーバー設定に失敗しました", &out.stderr));
     }
 
     let status = bw_status(&app)?;
@@ -316,10 +333,7 @@ pub fn vault_connect(app: tauri::AppHandle, master_password: String) -> Result<S
             None,
         )?;
         if !out.success {
-            return Err(format!(
-                "APIキーでのログインに失敗しました: {}",
-                out.stderr
-            ));
+            return Err(connect_error("APIキーでのログインに失敗しました", &out.stderr));
         }
     }
 
@@ -338,7 +352,7 @@ pub fn vault_connect(app: tauri::AppHandle, master_password: String) -> Result<S
     let session = out.stdout;
     let out = run_bw(&app, &["sync"], &[("BW_SESSION", &session)], None)?;
     if !out.success {
-        return Err(format!("syncに失敗しました: {}", out.stderr));
+        return Err(connect_error("syncに失敗しました", &out.stderr));
     }
     set_session(Some(session));
     let email = bw_status(&app)
@@ -496,6 +510,13 @@ mod tests {
         assert!(verify_reveal_password("correct horse battery", &hash));
         assert!(!verify_reveal_password("wrong password", &hash));
         assert!(!hash.contains("correct horse"));
+    }
+
+    #[test]
+    fn connect_error_without_external_tunnel_is_plain() {
+        // テスト環境では外部トンネル状態ではないため、案内は付かない
+        let msg = connect_error("ログインに失敗しました", "tlsv1 alert internal error");
+        assert_eq!(msg, "ログインに失敗しました: tlsv1 alert internal error");
     }
 
     #[test]
