@@ -3,16 +3,22 @@ mod git;
 mod github;
 mod settings;
 mod ssh;
+mod tunnel;
 mod vault;
 mod wsl;
 
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .setup(|app| {
+            // 設定で有効なら、アプリ起動と同時にSSHトンネルを張る
+            tunnel::reconcile_async(app.handle());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             settings::get_settings,
             settings::save_settings,
@@ -38,7 +44,16 @@ pub fn run() {
             vault::vault_lock,
             vault::vault_find_duplicates,
             vault::vault_create_login,
+            tunnel::tunnel_status,
+            tunnel::tunnel_start,
+            tunnel::tunnel_stop,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running kagiya");
+        .build(tauri::generate_context!())
+        .expect("error while building kagiya");
+    app.run(|_app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            // アプリ終了時にSSHトンネルの子プロセスを確実に止める
+            tunnel::shutdown();
+        }
+    });
 }
