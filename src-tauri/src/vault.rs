@@ -129,7 +129,7 @@ fn run_bw(
     })
 }
 
-fn session_token() -> Result<String, String> {
+pub(crate) fn session_token() -> Result<String, String> {
     SESSION
         .lock()
         .map_err(|_| "セッション状態を取得できません".to_string())?
@@ -394,10 +394,11 @@ fn vault_lock_inner(app: tauri::AppHandle) -> Result<(), String> {
         let _ = run_bw(&app, &["lock"], &[("BW_SESSION", &session)], None);
     }
     set_session(None);
+    crate::browser_import::clear();
     Ok(())
 }
 
-fn host_of(url: &str) -> String {
+pub(crate) fn host_of(url: &str) -> String {
     let u = url.trim();
     let rest = u.split("://").nth(1).unwrap_or(u);
     rest.split(['/', ':', '?', '#'])
@@ -542,7 +543,7 @@ mod tests {
 }
 
 /// bw のサブコマンドをセッション付きで実行し、JSON応答を返す共通処理
-fn bw_json(app: &tauri::AppHandle, args: &[&str], stdin_data: Option<&str>) -> Result<Value, String> {
+pub(crate) fn bw_json(app: &tauri::AppHandle, args: &[&str], stdin_data: Option<&str>) -> Result<Value, String> {
     crate::tunnel::ensure_for_vault(app)?;
     let session = session_token()?;
     let out = run_bw(app, args, &[("BW_SESSION", &session)], stdin_data)?;
@@ -607,13 +608,29 @@ fn vault_save_item_inner(app: tauri::AppHandle, item: Value) -> Result<Value, St
         .trim()
         .to_string();
     let encoded = bw_encode(&app, &item)?;
-    let saved = if id.is_empty() {
-        bw_json(&app, &["create", "item"], Some(&encoded))?
-    } else {
-        bw_json(&app, &["edit", "item", &id], Some(&encoded))?
-    };
+    let saved = save_encoded_item(&app, &id, &encoded)?;
     let _ = bw_json(&app, &["sync"], None);
     Ok(saved)
+}
+
+/// 応答がJSONではないため、bw_jsonを通さず成否だけを見る
+pub(crate) fn bw_sync(app: &tauri::AppHandle) -> Result<(), String> {
+    crate::tunnel::ensure_for_vault(app)?;
+    let session = session_token()?;
+    let out = run_bw(app, &["sync"], &[("BW_SESSION", &session)], None)?;
+    if !out.success {
+        return Err(format!("syncに失敗しました: {}", out.stderr));
+    }
+    Ok(())
+}
+
+/// base64化済みの項目を登録（idが空）または編集する。syncは呼び出し側で行う
+pub(crate) fn save_encoded_item(app: &tauri::AppHandle, id: &str, encoded: &str) -> Result<Value, String> {
+    if id.is_empty() {
+        bw_json(app, &["create", "item"], Some(encoded))
+    } else {
+        bw_json(app, &["edit", "item", id], Some(encoded))
+    }
 }
 
 /// 項目をゴミ箱へ移動する（permanent=true で完全削除）

@@ -14,6 +14,11 @@ import type {
   VaultItem,
   VaultFolder,
   TunnelStatus,
+  BrowserKind,
+  BrowserSources,
+  BrowserLoadResult,
+  BrowserPreview,
+  BrowserSaveResult,
 } from "./types";
 
 export const api = {
@@ -77,6 +82,20 @@ export const api = {
   vaultRestoreItem: (id: string) => invoke<void>("vault_restore_item", { id }),
   vaultGetTotp: (id: string) => invoke<string>("vault_get_totp", { id }),
   vaultSync: () => invoke<void>("vault_sync"),
+
+  browserImportSources: () => invoke<BrowserSources>("browser_import_sources"),
+  browserImportLoad: (browser: BrowserKind, profile: string, masterPassword: string) =>
+    invoke<BrowserLoadResult>("browser_import_load", {
+      browser,
+      profile,
+      masterPassword,
+    }),
+  browserImportLoadCsv: (path: string) =>
+    invoke<BrowserPreview>("browser_import_load_csv", { path }),
+  browserImportSave: (token: number, index: number, overwrite: boolean, tag: boolean) =>
+    invoke<BrowserSaveResult>("browser_import_save", { token, index, overwrite, tag }),
+  browserImportFinish: (token: number) =>
+    invoke<void>("browser_import_finish", { token }),
 
   tunnelStatus: () => invoke<TunnelStatus>("tunnel_status"),
   tunnelStart: () => invoke<TunnelStatus>("tunnel_start"),

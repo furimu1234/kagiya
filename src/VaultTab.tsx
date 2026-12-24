@@ -10,9 +10,13 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api } from "./api";
 import type {
+  BrowserKind,
+  BrowserPreview,
+  BrowserSources,
   Settings,
   TunnelStatus,
   VaultFolder,
@@ -103,6 +107,7 @@ const ICONS = {
   back: "M14.5 5l-7 7 7 7",
   play: "M8 5.5v13l10-6.5z",
   stop: "M7 7h10v10H7z",
+  download: "M12 4v11M7.5 11l4.5 4.5 4.5-4.5M4.5 19.5h15",
   dice: "M4.5 4.5h15v15h-15zM9 9h.01M15 9h.01M12 12h.01M9 15h.01M15 15h.01",
 } as const;
 
@@ -572,6 +577,7 @@ function VaultBrowser({
   const [open, setOpen] = useState<OpenItem | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [question, setQuestion] = useState<Question | null>(null);
+  const [importing, setImporting] = useState(false);
 
   const shellRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -914,6 +920,12 @@ function VaultBrowser({
             canCreateItem={!isTrash}
             onNew={startNew}
             onCreateFolder={createFolder}
+            onImport={async () => {
+              // 開いている項目が上書きされても、古い内容が詳細に残らないよう閉じておく
+              if (!(await canLeave())) return;
+              setOpen(null);
+              setImporting(true);
+            }}
             onDeleteFolder={
               filterKind === "folder" && folder ? () => deleteFolder(folder) : null
             }
@@ -999,6 +1011,15 @@ function VaultBrowser({
           )}
         </section>
       </div>
+      {importing && (
+        <ImportDialog
+          onClose={(changed) => {
+            setImporting(false);
+            if (changed) reload(false);
+          }}
+          log={log}
+        />
+      )}
       {question && (
         <ConfirmDialog
           question={question}
@@ -1046,6 +1067,471 @@ function ConfirmDialog({
           {question.okLabel}
         </button>
       </div>
+    </dialog>
+  );
+}
+
+const BROWSER_LABEL: Record<BrowserKind, string> = {
+  chrome: "Chrome",
+  firefox: "Firefox",
+};
+const BROWSERS: BrowserKind[] = ["chrome", "firefox"];
+/** 連続してこの件数だけ失敗したら、接続切れなどとみなして止める */
+const IMPORT_MAX_FAILURES = 3;
+
+type ImportStep = "select" | "preview" | "done";
+
+// パスワードはRust側だけが持ち、ここへは届かない。閉じたときに必ず破棄を依頼する
+function ImportDialog({
+  onClose,
+  log,
+}: {
+  onClose: (changed: boolean) => void;
+  log: Log;
+}) {
+  const [step, setStep] = useState<ImportStep>("select");
+  const [sources, setSources] = useState<BrowserSources | null>(null);
+  const [browser, setBrowser] = useState<BrowserKind>("chrome");
+  const [profile, setProfile] = useState("");
+  const [askMaster, setAskMaster] = useState(false);
+  const [master, setMaster] = useState("");
+  const [fromCsv, setFromCsv] = useState(false);
+  const [preview, setPreview] = useState<BrowserPreview | null>(null);
+  const [excluded, setExcluded] = useState<ReadonlySet<number>>(new Set());
+  const [overwrite, setOverwrite] = useState(false);
+  const [tag, setTag] = useState(true);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [running, setRunning] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [totals, setTotals] = useState({ created: 0, updated: 0, skipped: 0 });
+
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const alive = useRef(true);
+  const stop = useRef(false);
+  const token = useRef<number | null>(null);
+  const changed = useRef(false);
+  const titleId = useId();
+  const profileId = useId();
+
+  const discard = useCallback(async () => {
+    const current = token.current;
+    token.current = null;
+    if (current !== null) await api.browserImportFinish(current);
+  }, []);
+
+  useEffect(() => {
+    alive.current = true;
+    const el = dialogRef.current;
+    if (el && !el.open) el.showModal();
+    return () => {
+      alive.current = false;
+      discard().catch(() => {});
+    };
+  }, [discard]);
+
+  useEffect(() => {
+    api
+      .browserImportSources()
+      .then((found) => {
+        if (!alive.current) return;
+        setSources(found);
+        const first = BROWSERS.find((b) => found[b].length > 0) ?? "chrome";
+        setBrowser(first);
+        setProfile(found[first][0]?.id ?? "");
+      })
+      .catch((e) => {
+        if (alive.current) setError(`ブラウザを探せませんでした: ${e}`);
+      });
+  }, []);
+
+  const close = () => {
+    if (!busy) onClose(changed.current);
+  };
+
+  const chooseProfile = (nextBrowser: BrowserKind, id: string) => {
+    setBrowser(nextBrowser);
+    setProfile(id);
+    setAskMaster(false);
+    setMaster("");
+    setError(null);
+  };
+
+  const showPreview = (next: BrowserPreview, csv: boolean) => {
+    token.current = next.token;
+    if (!alive.current) {
+      // 読み取り中に画面が閉じられた
+      discard().catch(() => {});
+      return;
+    }
+    setPreview(next);
+    setFromCsv(csv);
+    setExcluded(new Set());
+    setTotals({ created: 0, updated: 0, skipped: 0 });
+    setStep("preview");
+  };
+
+  const load = async () => {
+    setBusy("読み取り中…");
+    setError(null);
+    try {
+      const result = await api.browserImportLoad(browser, profile, master);
+      if (result.preview) {
+        showPreview(result.preview, false);
+        setAskMaster(false);
+      } else if (result.needs_master_password) {
+        if (askMaster) setError("マスターパスワードが違います");
+        setAskMaster(true);
+      }
+      setMaster("");
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const loadCsv = async () => {
+    setError(null);
+    try {
+      const path = await openDialog({
+        directory: false,
+        multiple: false,
+        filters: [{ name: "CSV", extensions: ["csv"] }],
+      });
+      if (typeof path !== "string") return;
+      setBusy("読み取り中…");
+      showPreview(await api.browserImportLoadCsv(path), true);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const back = async () => {
+    await discard().catch((e) => log(`同期失敗: ${e}`));
+    setPreview(null);
+    setError(null);
+    setStep("select");
+  };
+
+  const entries = preview?.entries ?? [];
+  const targets = entries.filter((e) => !excluded.has(e.index));
+  const duplicates = entries.filter((e) => e.duplicate).length;
+
+  const run = async () => {
+    if (!preview || targets.length === 0) return;
+    stop.current = false;
+    setRunning(true);
+    setError(null);
+    const count = { ...totals };
+    const done = new Set<number>();
+    let failed = 0;
+    let streak = 0;
+    let lastError = "";
+    for (const entry of targets) {
+      if (stop.current || !alive.current || streak >= IMPORT_MAX_FAILURES) break;
+      setBusy(`登録中… ${done.size + failed + 1} / ${targets.length}`);
+      try {
+        const result = await api.browserImportSave(
+          preview.token,
+          entry.index,
+          overwrite,
+          tag,
+        );
+        count[result] += 1;
+        if (result !== "skipped") changed.current = true;
+        done.add(entry.index);
+        streak = 0;
+      } catch (e) {
+        failed += 1;
+        streak += 1;
+        lastError = String(e);
+      }
+    }
+    // 途中で画面が消えたときの破棄は、アンマウント時の処理が済ませている
+    if (!alive.current) return;
+
+    setTotals(count);
+    log(
+      `${BROWSER_LABEL[preview.source]}からインポート: 新規${count.created}件、上書き${count.updated}件、スキップ${count.skipped}件` +
+        (failed > 0 ? `、失敗${failed}件` : ""),
+    );
+    if (done.size === targets.length) {
+      setBusy("同期中…");
+      await discard().catch((e) => log(`同期失敗: ${e}`));
+      setPreview(null);
+      setStep("done");
+    } else {
+      setPreview({ ...preview, entries: entries.filter((e) => !done.has(e.index)) });
+      setError(
+        failed > 0
+          ? `${failed}件を登録できませんでした。残りは再試行できます: ${lastError}`
+          : "中止しました。残りは続けて登録できます",
+      );
+    }
+    setBusy(null);
+    setRunning(false);
+  };
+
+  const profiles = sources?.[browser] ?? [];
+  const tagLabel = `imported, ${preview?.source ?? browser}`;
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className="vault-dialog vault-import"
+      aria-labelledby={titleId}
+      onCancel={(e) => {
+        e.preventDefault();
+        close();
+      }}
+    >
+      <h2 id={titleId} className="vault-import-title">
+        ブラウザからインポート
+      </h2>
+
+      {step === "select" && (
+        <form
+          className="vault-import-body"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!busy && profile) load();
+          }}
+        >
+          <div className="vault-import-browsers">
+            {BROWSERS.map((b) => (
+              <button
+                key={b}
+                type="button"
+                className="vault-btn"
+                aria-pressed={sources?.supported ? browser === b : undefined}
+                disabled={!sources?.supported || busy !== null}
+                onClick={() => chooseProfile(b, sources?.[b][0]?.id ?? "")}
+              >
+                {BROWSER_LABEL[b]}
+              </button>
+            ))}
+          </div>
+          {!sources && !error && <p className="vault-muted">確認中…</p>}
+          {sources && !sources.supported && (
+            <p className="vault-muted">ブラウザからの直接読み取りはWindowsでのみ対応</p>
+          )}
+          {sources?.supported && profiles.length === 0 && (
+            <p className="vault-muted">保存済みログインが見つかりません</p>
+          )}
+          {profiles.length > 0 && (
+            <label className="vault-import-field" htmlFor={profileId}>
+              プロファイル
+              <select
+                id={profileId}
+                value={profile}
+                disabled={busy !== null}
+                onChange={(e) => chooseProfile(browser, e.target.value)}
+              >
+                {profiles.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          {askMaster && (
+            <label className="vault-import-field">
+              Firefoxのマスターパスワード
+              <input
+                type="password"
+                value={master}
+                onChange={(e) => setMaster(e.target.value)}
+                autoComplete="off"
+                autoFocus
+              />
+            </label>
+          )}
+          {error && (
+            <p className="vault-result" data-kind="error" role="alert">
+              {error}
+            </p>
+          )}
+          <div className="vault-import-csv">
+            <span className="vault-muted">
+              読み取れないときは、ブラウザで書き出したCSVを使えます
+            </span>
+            <button
+              type="button"
+              className="vault-btn"
+              onClick={loadCsv}
+              disabled={busy !== null}
+            >
+              CSVを選ぶ
+            </button>
+          </div>
+          <div className="vault-dialog-actions">
+            <button
+              type="button"
+              className="vault-btn"
+              onClick={close}
+              disabled={busy !== null}
+            >
+              キャンセル
+            </button>
+            <button
+              type="submit"
+              className="vault-btn is-primary"
+              disabled={busy !== null || !profile || (askMaster && !master)}
+            >
+              {busy ?? "読み取る"}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {step === "preview" && preview && (
+        <div className="vault-import-body">
+          <p className="vault-import-summary">
+            {BROWSER_LABEL[preview.source]}: {entries.length}件
+            {duplicates > 0 && `（重複${duplicates}件）`}
+          </p>
+          {preview.protected > 0 && (
+            <p className="vault-result">
+              {preview.protected}
+              件はChromeの保護により読み取れません。ChromeからCSVを書き出して取り込んでください
+            </p>
+          )}
+          {preview.unreadable > 0 && (
+            <p className="vault-result">
+              {preview.unreadable}件は読み取れないため除外しました
+            </p>
+          )}
+          {entries.length > 0 && (
+            <>
+              <label className="vault-import-check">
+                <input
+                  type="checkbox"
+                  checked={targets.length === entries.length}
+                  disabled={running}
+                  onChange={(e) =>
+                    setExcluded(
+                      new Set(e.target.checked ? [] : entries.map((x) => x.index)),
+                    )
+                  }
+                />
+                すべて選択
+              </label>
+              <ul className="vault-import-list">
+                {entries.map((entry) => (
+                  <li key={entry.index}>
+                    <label className="vault-import-row">
+                      <input
+                        type="checkbox"
+                        checked={!excluded.has(entry.index)}
+                        disabled={running}
+                        onChange={() =>
+                          setExcluded((prev) => {
+                            const next = new Set(prev);
+                            if (!next.delete(entry.index)) next.add(entry.index);
+                            return next;
+                          })
+                        }
+                      />
+                      <span className="vault-row-main">
+                        <span className="vault-row-name" title={entry.url}>
+                          {entry.url}
+                        </span>
+                        <span className="vault-row-sub" title={entry.username}>
+                          {entry.username || "ユーザー名なし"}
+                        </span>
+                      </span>
+                      {entry.duplicate && <span className="vault-chip">重複</span>}
+                      <span className="vault-import-secret" aria-label="パスワード（非表示）">
+                        ••••••
+                      </span>
+                    </label>
+                  </li>
+                ))}
+              </ul>
+              <div className="vault-import-options">
+                {duplicates > 0 && (
+                  <label className="vault-import-check">
+                    重複
+                    <select
+                      value={overwrite ? "overwrite" : "skip"}
+                      disabled={running}
+                      onChange={(e) => setOverwrite(e.target.value === "overwrite")}
+                    >
+                      <option value="skip">スキップ</option>
+                      <option value="overwrite">パスワードを上書き</option>
+                    </select>
+                  </label>
+                )}
+                <label className="vault-import-check">
+                  <input
+                    type="checkbox"
+                    checked={tag}
+                    disabled={running}
+                    onChange={(e) => setTag(e.target.checked)}
+                  />
+                  タグを付ける（{tagLabel}）
+                </label>
+              </div>
+            </>
+          )}
+          {error && (
+            <p className="vault-result" data-kind="error" role="alert">
+              {error}
+            </p>
+          )}
+          <div className="vault-dialog-actions">
+            {running ? (
+              <button
+                type="button"
+                className="vault-btn"
+                onClick={() => {
+                  stop.current = true;
+                }}
+              >
+                中止
+              </button>
+            ) : (
+              <>
+                <button type="button" className="vault-btn" onClick={back}>
+                  戻る
+                </button>
+                <button type="button" className="vault-btn" onClick={close}>
+                  閉じる
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              className="vault-btn is-primary"
+              onClick={run}
+              disabled={running || targets.length === 0}
+            >
+              {busy ?? `${targets.length}件を登録`}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {step === "done" && (
+        <div className="vault-import-body">
+          <p className="vault-result" data-kind="success" role="status">
+            新規{totals.created}件、上書き{totals.updated}件、スキップ{totals.skipped}件
+          </p>
+          {fromCsv && (
+            <p className="vault-result">
+              CSVにはパスワードがそのまま入っています。不要になったら削除してください
+            </p>
+          )}
+          <div className="vault-dialog-actions">
+            <button type="button" className="vault-btn is-primary" onClick={close}>
+              閉じる
+            </button>
+          </div>
+        </div>
+      )}
     </dialog>
   );
 }
@@ -1106,6 +1592,7 @@ function ListHeader({
   canCreateItem,
   onNew,
   onCreateFolder,
+  onImport,
   onDeleteFolder,
 }: {
   title: string;
@@ -1113,6 +1600,7 @@ function ListHeader({
   canCreateItem: boolean;
   onNew: (type: VaultItemType) => void;
   onCreateFolder: (name: string) => Promise<boolean>;
+  onImport: () => void;
   onDeleteFolder: (() => void) | null;
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
@@ -1193,6 +1681,18 @@ function ListHeader({
               >
                 <Icon name="folder" />
                 フォルダ
+              </button>
+              <hr />
+              <button
+                type="button"
+                className="vault-menuitem"
+                onClick={() => {
+                  setMenuOpen(false);
+                  onImport();
+                }}
+              >
+                <Icon name="download" />
+                ブラウザからインポート
               </button>
             </div>
           )}
