@@ -66,6 +66,28 @@ function useLog() {
 export default function App() {
   const [tab, setTab] = useState<Tab>("env");
   const [settings, setSettings] = useState<Settings | null>(null);
+  const [tunnelState, setTunnelState] = useState<string>("");
+  const [vaultReady, setVaultReady] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    const refreshStatus = async () => {
+      try {
+        const t = await api.tunnelStatus();
+        setTunnelState(t.message);
+      } catch {
+        /* 状態取得の失敗は表示しない */
+      }
+      try {
+        const v = await api.vaultStatus();
+        setVaultReady(Boolean(v.server_url) && v.has_api_key);
+      } catch {
+        setVaultReady(null);
+      }
+    };
+    refreshStatus();
+    const id = setInterval(refreshStatus, 5000);
+    return () => clearInterval(id);
+  }, [tab]);
   const [appVersion, setAppVersion] = useState<string>("");
   const [updateState, setUpdateState] = useState<UpdateState>({ kind: "idle" });
   const { lines, log } = useLog();
@@ -149,30 +171,35 @@ export default function App() {
     checkForUpdate(false);
   }, [log, checkForUpdate]);
 
+  const menu: { id: Tab; label: string }[] = [
+    { id: "env", label: "env編集" },
+    { id: "password", label: "パスワード" },
+    { id: "ssh", label: "SSH鍵" },
+    { id: "settings", label: "設定" },
+  ];
+
   return (
     <div className="app">
-      <header>
+      <aside className="sidebar">
         <h1>kagiya（鍵屋）</h1>
-        <nav>
-          <button className={tab === "env" ? "active" : ""} onClick={() => setTab("env")}>
-            env編集
-          </button>
-          <button
-            className={tab === "password" ? "active" : ""}
-            onClick={() => setTab("password")}
-          >
-            パスワード
-          </button>
-          <button className={tab === "ssh" ? "active" : ""} onClick={() => setTab("ssh")}>
-            SSH鍵
-          </button>
-          <button
-            className={tab === "settings" ? "active" : ""}
-            onClick={() => setTab("settings")}
-          >
-            設定
-          </button>
+        <nav className="side-nav">
+          {menu.map((m) => (
+            <button
+              key={m.id}
+              className={tab === m.id ? "active" : ""}
+              onClick={() => setTab(m.id)}
+            >
+              {m.label}
+            </button>
+          ))}
         </nav>
+        <div className="side-status">
+          {tunnelState && <div>SSHトンネル: {tunnelState}</div>}
+          {vaultReady !== null && (
+            <div>vault: {vaultReady ? "登録済み" : "未登録（設定）"}</div>
+          )}
+          {appVersion && <div>バージョン {appVersion}</div>}
+        </div>
         {updateState.kind === "available" && (
           <span className="update">
             新しいバージョン {updateState.update.version} があります
@@ -188,32 +215,34 @@ export default function App() {
         {updateState.kind === "installing" && (
           <span className="update">{updateState.version} をインストール中…</span>
         )}
-      </header>
+      </aside>
 
-      <main>
-        {tab === "env" && settings && (
-          <EnvTab settings={settings} setSettings={setSettings} log={log} />
-        )}
-        {tab === "password" && <VaultTab settings={settings} log={log} />}
-        {tab === "ssh" && <SshTab settings={settings} log={log} />}
-        {tab === "settings" && settings && (
-          <SettingsTab
-            settings={settings}
-            setSettings={setSettings}
-            log={log}
-            appVersion={appVersion}
-            updateState={updateState}
-            onCheckUpdate={() => checkForUpdate(true)}
-            onInstallUpdate={installUpdate}
-          />
-        )}
-      </main>
+      <div className="content">
+        <main>
+          {tab === "env" && settings && (
+            <EnvTab settings={settings} setSettings={setSettings} log={log} />
+          )}
+          {tab === "password" && <VaultTab settings={settings} log={log} />}
+          {tab === "ssh" && <SshTab settings={settings} log={log} />}
+          {tab === "settings" && settings && (
+            <SettingsTab
+              settings={settings}
+              setSettings={setSettings}
+              log={log}
+              appVersion={appVersion}
+              updateState={updateState}
+              onCheckUpdate={() => checkForUpdate(true)}
+              onInstallUpdate={installUpdate}
+            />
+          )}
+        </main>
 
-      <footer className="log">
-        {lines.map((l, i) => (
-          <div key={i}>{l}</div>
-        ))}
-      </footer>
+        <footer className="log">
+          {lines.map((l, i) => (
+            <div key={i}>{l}</div>
+          ))}
+        </footer>
+      </div>
     </div>
   );
 }
@@ -824,11 +853,20 @@ function VaultTab({
     }
   };
 
-  if (!settings?.vault_url) {
+  const vaultUrl = status?.server_url || settings?.vault_url || "";
+  if (!status) {
+    return <p className="hint">vaultの状態を確認中…</p>;
+  }
+  if (!vaultUrl || !status.has_api_key) {
+    const missing = [
+      !vaultUrl ? "vaultのURLが未保存です" : null,
+      !status.has_api_key ? "個人APIキーが未保存です" : null,
+    ].filter(Boolean);
     return (
       <p className="hint">
-        設定タブでvaultのURLと個人APIキーを登録してください。登録したログイン項目は、
-        Bitwardenブラウザ拡張（サーバーURLをvaultに向ける）で自動入力できます。
+        設定タブでvaultのURLと個人APIキーを登録してください（{missing.join("、")}）。
+        登録したログイン項目は、Bitwardenブラウザ拡張（サーバーURLをvaultに向ける）で
+        自動入力できます。
       </p>
     );
   }
@@ -837,7 +875,7 @@ function VaultTab({
     <section className="settings">
       <h2>vaultへの接続</h2>
       <p className="hint">
-        サーバー: {settings.vault_url}
+        サーバー: {vaultUrl}
         {status?.user_email ? ` / ${status.user_email}` : ""}
         {status?.has_api_key ? " / 個人APIキー保存済み" : " / 個人APIキー未保存（設定タブ）"}
         {status?.unlocked ? " / unlock済み" : " / ロック中"}
@@ -1242,6 +1280,8 @@ function SettingsTab({
 
   const saveVaultApiKey = async () => {
     try {
+      await api.saveSettings(draft);
+      setSettings(draft);
       await api.vaultSetApiKey(vaultClientId, vaultClientSecret);
       setVaultClientId("");
       setVaultClientSecret("");
@@ -1347,10 +1387,17 @@ function SettingsTab({
       </label>
       <label>
         個人APIキー client_id
+        {hasVaultApiKey && (
+          <span className="hint">（保存済み。再入力して保存すると上書きします）</span>
+        )}
         <input
           value={vaultClientId}
           onChange={(e) => setVaultClientId(e.target.value)}
-          placeholder="user.xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+          placeholder={
+            hasVaultApiKey
+              ? "保存済み（変更する場合のみ再入力）"
+              : "user.xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+          }
         />
       </label>
       <label>
@@ -1360,7 +1407,11 @@ function SettingsTab({
             type="password"
             value={vaultClientSecret}
             onChange={(e) => setVaultClientSecret(e.target.value)}
-            placeholder="OSの資格情報ストアへ保存します"
+            placeholder={
+              hasVaultApiKey
+                ? "保存済み（変更する場合のみ再入力）"
+                : "OSの資格情報ストアへ保存します"
+            }
             style={{ flex: 1 }}
           />
           <button
