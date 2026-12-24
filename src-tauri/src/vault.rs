@@ -16,6 +16,9 @@ const KEYRING_CLIENT_ID: &str = "vault-client-id";
 const KEYRING_CLIENT_SECRET: &str = "vault-client-secret";
 
 static SESSION: Mutex<Option<String>> = Mutex::new(None);
+/// 接続時に取得したメールアドレスのキャッシュ。状態確認のたびにbw（Node）を
+/// 起動するとメインスレッドを塞いで入力が重くなるため、ここから返す。
+static USER_EMAIL: Mutex<Option<String>> = Mutex::new(None);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct VaultStatus {
@@ -157,13 +160,10 @@ pub fn vault_status(app: tauri::AppHandle) -> Result<VaultStatus, String> {
         .lock()
         .map(|g| g.is_some())
         .unwrap_or(false);
-    let user_email = bw_status(&app)
+    let user_email = USER_EMAIL
+        .lock()
         .ok()
-        .and_then(|v| {
-            v.get("userEmail")
-                .and_then(|e| e.as_str())
-                .map(|e| e.to_string())
-        })
+        .and_then(|g| g.clone())
         .unwrap_or_default();
     Ok(VaultStatus {
         configured: !s.vault_url.trim().is_empty(),
@@ -278,8 +278,7 @@ fn connect_error(context: &str, detail: &str) -> String {
 }
 
 /// 接続テスト: サーバー設定 → APIキーでログイン → マスターパスワードでunlock → sync
-#[tauri::command]
-pub fn vault_connect(app: tauri::AppHandle, master_password: String) -> Result<String, String> {
+fn vault_connect_inner(app: tauri::AppHandle, master_password: String) -> Result<String, String> {
     // SSHトンネルが有効なら、落ちていたら張り直してから接続する
     crate::tunnel::ensure_for_vault(&app)?;
     let s = settings::load(&app)?;
@@ -305,16 +304,30 @@ pub fn vault_connect(app: tauri::AppHandle, master_password: String) -> Result<S
         .get("status")
         .and_then(|v| v.as_str())
         .unwrap_or("unauthenticated");
-    if !current_server.is_empty()
-        && current_server.trim_end_matches('/') != url
-        && login_status != "unauthenticated"
-    {
-        let _ = run_bw(&app, &["logout"], &[], None);
-        set_session(None);
-    }
-    let out = run_bw(&app, &["config", "server", url], &[], None)?;
-    if !out.success {
-        return Err(connect_error("サーバー設定に失敗しました", &out.stderr));
+    // bw config server はログイン済みだと "Logout required before server config
+    // update" で失敗する。URLが既に一致していれば設定自体をスキップし、
+    // URLが変わる場合だけlogoutしてから設定する。
+    let server_matches = !current_server.is_empty()
+        && current_server.trim_end_matches('/') == url;
+    if !server_matches {
+        if login_status != "unauthenticated" {
+            let _ = run_bw(&app, &["logout"], &[], None);
+            set_session(None);
+        }
+        let out = run_bw(&app, &["config", "server", url], &[], None)?;
+        if !out.success {
+            // 状態判定が古くてlogout漏れした場合の保険: logoutして1回だけ再試行
+            if out.stderr.contains("Logout required") {
+                let _ = run_bw(&app, &["logout"], &[], None);
+                set_session(None);
+                let retry = run_bw(&app, &["config", "server", url], &[], None)?;
+                if !retry.success {
+                    return Err(connect_error("サーバー設定に失敗しました", &retry.stderr));
+                }
+            } else {
+                return Err(connect_error("サーバー設定に失敗しました", &out.stderr));
+            }
+        }
     }
 
     let status = bw_status(&app)?;
@@ -363,6 +376,9 @@ pub fn vault_connect(app: tauri::AppHandle, master_password: String) -> Result<S
                 .map(|e| e.to_string())
         })
         .unwrap_or_default();
+    if let Ok(mut g) = USER_EMAIL.lock() {
+        *g = if email.is_empty() { None } else { Some(email.clone()) };
+    }
     if email.is_empty() {
         Ok("vaultへ接続しました（ログイン・unlock・sync完了）".to_string())
     } else {
@@ -373,8 +389,7 @@ pub fn vault_connect(app: tauri::AppHandle, master_password: String) -> Result<S
 }
 
 /// vaultをロックする（セッション破棄）
-#[tauri::command]
-pub fn vault_lock(app: tauri::AppHandle) -> Result<(), String> {
+fn vault_lock_inner(app: tauri::AppHandle) -> Result<(), String> {
     if let Ok(session) = session_token() {
         let _ = run_bw(&app, &["lock"], &[("BW_SESSION", &session)], None);
     }
@@ -392,8 +407,7 @@ fn host_of(url: &str) -> String {
 }
 
 /// 同名または同ホストの既存項目を探す（重複登録の警告用）
-#[tauri::command]
-pub fn vault_find_duplicates(
+fn vault_find_duplicates_inner(
     app: tauri::AppHandle,
     name: String,
     url: String,
@@ -441,8 +455,7 @@ pub fn vault_find_duplicates(
 }
 
 /// ログイン項目をvaultへ登録する（ブラウザ拡張で自動入力できるlogin型・URIs付き）
-#[tauri::command]
-pub fn vault_create_login(app: tauri::AppHandle, item: VaultLoginItem) -> Result<String, String> {
+fn vault_create_login_inner(app: tauri::AppHandle, item: VaultLoginItem) -> Result<String, String> {
     crate::tunnel::ensure_for_vault(&app)?;
     let session = session_token()?;
     if item.name.trim().is_empty() {
@@ -526,4 +539,203 @@ mod tests {
         assert_eq!(host_of("example.com/path"), "example.com");
         assert_eq!(host_of(""), "");
     }
+}
+
+/// bw のサブコマンドをセッション付きで実行し、JSON応答を返す共通処理
+fn bw_json(app: &tauri::AppHandle, args: &[&str], stdin_data: Option<&str>) -> Result<Value, String> {
+    crate::tunnel::ensure_for_vault(app)?;
+    let session = session_token()?;
+    let out = run_bw(app, args, &[("BW_SESSION", &session)], stdin_data)?;
+    if !out.success {
+        return Err(format!("vault操作に失敗しました: {}", out.stderr));
+    }
+    if out.stdout.is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_str(&out.stdout).map_err(|e| format!("vaultの応答を読めません: {e}"))
+}
+
+fn bw_encode(app: &tauri::AppHandle, payload: &Value) -> Result<String, String> {
+    let enc = run_bw(app, &["encode"], &[], Some(&payload.to_string()))?;
+    if !enc.success {
+        return Err(format!("項目のエンコードに失敗しました: {}", enc.stderr));
+    }
+    Ok(enc.stdout)
+}
+
+/// 項目一覧（trash=true でゴミ箱）。タグはカスタムフィールド「kagiya:tags」に
+/// カンマ区切りで保持する（Bitwardenにタグ概念が無いため。複数タグ可で、
+/// ブラウザ拡張やWeb画面では通常のカスタムフィールドとして見えるだけで壊れない）。
+fn vault_list_items_inner(app: tauri::AppHandle, trash: bool) -> Result<Value, String> {
+    if trash {
+        bw_json(&app, &["list", "items", "--trash"], None)
+    } else {
+        bw_json(&app, &["list", "items"], None)
+    }
+}
+
+fn vault_list_folders_inner(app: tauri::AppHandle) -> Result<Value, String> {
+    bw_json(&app, &["list", "folders"], None)
+}
+
+fn vault_create_folder_inner(app: tauri::AppHandle, name: String) -> Result<Value, String> {
+    if name.trim().is_empty() {
+        return Err("フォルダ名を入力してください".to_string());
+    }
+    let payload = json!({ "name": name.trim() });
+    let encoded = bw_encode(&app, &payload)?;
+    bw_json(&app, &["create", "folder"], Some(&encoded))
+}
+
+fn vault_delete_folder_inner(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    bw_json(&app, &["delete", "folder", &id], None)?;
+    Ok(())
+}
+
+/// 項目の新規作成・編集。id が空なら作成、あれば編集。
+/// 画面側が一覧で受け取った項目オブジェクトをそのまま送るため、
+/// 未知のフィールドも保持したまま bw へ渡せる。
+fn vault_save_item_inner(app: tauri::AppHandle, item: Value) -> Result<Value, String> {
+    let name = item.get("name").and_then(|n| n.as_str()).unwrap_or("").trim();
+    if name.is_empty() {
+        return Err("名前を入力してください".to_string());
+    }
+    let id = item
+        .get("id")
+        .and_then(|i| i.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let encoded = bw_encode(&app, &item)?;
+    let saved = if id.is_empty() {
+        bw_json(&app, &["create", "item"], Some(&encoded))?
+    } else {
+        bw_json(&app, &["edit", "item", &id], Some(&encoded))?
+    };
+    let _ = bw_json(&app, &["sync"], None);
+    Ok(saved)
+}
+
+/// 項目をゴミ箱へ移動する（permanent=true で完全削除）
+fn vault_delete_item_inner(app: tauri::AppHandle, id: String, permanent: bool) -> Result<(), String> {
+    if permanent {
+        bw_json(&app, &["delete", "item", &id, "--permanent"], None)?;
+    } else {
+        bw_json(&app, &["delete", "item", &id], None)?;
+    }
+    let _ = bw_json(&app, &["sync"], None);
+    Ok(())
+}
+
+fn vault_restore_item_inner(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    bw_json(&app, &["restore", "item", &id], None)?;
+    let _ = bw_json(&app, &["sync"], None);
+    Ok(())
+}
+
+/// TOTP設定済み項目のワンタイムコードを取得する
+fn vault_get_totp_inner(app: tauri::AppHandle, id: String) -> Result<String, String> {
+    crate::tunnel::ensure_for_vault(&app)?;
+    let session = session_token()?;
+    let out = run_bw(&app, &["get", "totp", &id], &[("BW_SESSION", &session)], None)?;
+    if !out.success {
+        return Err(format!("TOTPコードを取得できません: {}", out.stderr));
+    }
+    Ok(out.stdout)
+}
+
+fn vault_sync_inner(app: tauri::AppHandle) -> Result<(), String> {
+    bw_json(&app, &["sync"], None)?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn vault_connect(app: tauri::AppHandle, master_password: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || vault_connect_inner(app, master_password))
+        .await
+        .map_err(|e| format!("vault操作の実行に失敗しました: {e}"))?
+}
+
+#[tauri::command]
+pub async fn vault_lock(app: tauri::AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || vault_lock_inner(app))
+        .await
+        .map_err(|e| format!("vault操作の実行に失敗しました: {e}"))?
+}
+
+#[tauri::command]
+pub async fn vault_find_duplicates(app: tauri::AppHandle, name: String, url: String) -> Result<Vec<VaultDuplicate>, String> {
+    tauri::async_runtime::spawn_blocking(move || vault_find_duplicates_inner(app, name, url))
+        .await
+        .map_err(|e| format!("vault操作の実行に失敗しました: {e}"))?
+}
+
+#[tauri::command]
+pub async fn vault_create_login(app: tauri::AppHandle, item: VaultLoginItem) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || vault_create_login_inner(app, item))
+        .await
+        .map_err(|e| format!("vault操作の実行に失敗しました: {e}"))?
+}
+
+#[tauri::command]
+pub async fn vault_list_items(app: tauri::AppHandle, trash: bool) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || vault_list_items_inner(app, trash))
+        .await
+        .map_err(|e| format!("vault操作の実行に失敗しました: {e}"))?
+}
+
+#[tauri::command]
+pub async fn vault_list_folders(app: tauri::AppHandle) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || vault_list_folders_inner(app))
+        .await
+        .map_err(|e| format!("vault操作の実行に失敗しました: {e}"))?
+}
+
+#[tauri::command]
+pub async fn vault_create_folder(app: tauri::AppHandle, name: String) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || vault_create_folder_inner(app, name))
+        .await
+        .map_err(|e| format!("vault操作の実行に失敗しました: {e}"))?
+}
+
+#[tauri::command]
+pub async fn vault_delete_folder(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || vault_delete_folder_inner(app, id))
+        .await
+        .map_err(|e| format!("vault操作の実行に失敗しました: {e}"))?
+}
+
+#[tauri::command]
+pub async fn vault_save_item(app: tauri::AppHandle, item: Value) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || vault_save_item_inner(app, item))
+        .await
+        .map_err(|e| format!("vault操作の実行に失敗しました: {e}"))?
+}
+
+#[tauri::command]
+pub async fn vault_delete_item(app: tauri::AppHandle, id: String, permanent: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || vault_delete_item_inner(app, id, permanent))
+        .await
+        .map_err(|e| format!("vault操作の実行に失敗しました: {e}"))?
+}
+
+#[tauri::command]
+pub async fn vault_restore_item(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || vault_restore_item_inner(app, id))
+        .await
+        .map_err(|e| format!("vault操作の実行に失敗しました: {e}"))?
+}
+
+#[tauri::command]
+pub async fn vault_get_totp(app: tauri::AppHandle, id: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || vault_get_totp_inner(app, id))
+        .await
+        .map_err(|e| format!("vault操作の実行に失敗しました: {e}"))?
+}
+
+#[tauri::command]
+pub async fn vault_sync(app: tauri::AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || vault_sync_inner(app))
+        .await
+        .map_err(|e| format!("vault操作の実行に失敗しました: {e}"))?
 }

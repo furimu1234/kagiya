@@ -11,6 +11,8 @@ import type {
   VaultLoginItem,
   VaultDuplicate,
   VaultApiKey,
+  VaultItem,
+  VaultFolder,
   TunnelStatus,
 } from "./types";
 
@@ -62,6 +64,19 @@ export const api = {
     invoke<VaultDuplicate[]>("vault_find_duplicates", { name, url }),
   vaultCreateLogin: (item: VaultLoginItem) =>
     invoke<string>("vault_create_login", { item }),
+  vaultListItems: (trash: boolean) =>
+    invoke<VaultItem[]>("vault_list_items", { trash }),
+  vaultListFolders: () => invoke<VaultFolder[]>("vault_list_folders"),
+  vaultCreateFolder: (name: string) =>
+    invoke<VaultFolder>("vault_create_folder", { name }),
+  vaultDeleteFolder: (id: string) => invoke<void>("vault_delete_folder", { id }),
+  vaultSaveItem: (item: VaultItem) =>
+    invoke<VaultItem>("vault_save_item", { item }),
+  vaultDeleteItem: (id: string, permanent: boolean) =>
+    invoke<void>("vault_delete_item", { id, permanent }),
+  vaultRestoreItem: (id: string) => invoke<void>("vault_restore_item", { id }),
+  vaultGetTotp: (id: string) => invoke<string>("vault_get_totp", { id }),
+  vaultSync: () => invoke<void>("vault_sync"),
 
   tunnelStatus: () => invoke<TunnelStatus>("tunnel_status"),
   tunnelStart: () => invoke<TunnelStatus>("tunnel_start"),
