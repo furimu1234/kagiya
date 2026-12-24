@@ -20,7 +20,14 @@ import {
   type VaultDuplicate,
 } from "./types";
 
-type Tab = "env" | "password" | "ssh" | "settings";
+type Tab = "env" | "password" | "ssh";
+type SettingsCategory =
+  | "general"
+  | "github"
+  | "vault"
+  | "tunnel"
+  | "servers"
+  | "update";
 
 function mergeDetected(base: Settings, d: DetectedSetup): Settings {
   const servers = [...base.servers];
@@ -65,6 +72,7 @@ function useLog() {
 
 export default function App() {
   const [tab, setTab] = useState<Tab>("env");
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [settings, setSettings] = useState<Settings | null>(null);
   const [tunnelState, setTunnelState] = useState<string>("");
   const [vaultReady, setVaultReady] = useState<boolean | null>(null);
@@ -88,6 +96,14 @@ export default function App() {
     const id = setInterval(refreshStatus, 5000);
     return () => clearInterval(id);
   }, [tab]);
+  useEffect(() => {
+    if (!settingsOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setSettingsOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [settingsOpen]);
   const [appVersion, setAppVersion] = useState<string>("");
   const [updateState, setUpdateState] = useState<UpdateState>({ kind: "idle" });
   const { lines, log } = useLog();
@@ -155,7 +171,7 @@ export default function App() {
               await api.saveSettings(merged);
               setSettings(merged);
               for (const n of d.notes) log(n);
-              log("設定を自動検出しました。env編集タブで確認してください");
+              log("設定を自動検出しました。env編集で確認してください");
               return;
             }
           } catch {
@@ -175,8 +191,27 @@ export default function App() {
     { id: "env", label: "env編集" },
     { id: "password", label: "パスワード" },
     { id: "ssh", label: "SSH鍵" },
-    { id: "settings", label: "設定" },
   ];
+
+  if (settingsOpen && settings) {
+    return (
+      <div className="app">
+        <SettingsScreen
+          settings={settings}
+          setSettings={setSettings}
+          log={log}
+          appVersion={appVersion}
+          updateState={updateState}
+          onCheckUpdate={() => checkForUpdate(true)}
+          onInstallUpdate={installUpdate}
+          onClose={() => setSettingsOpen(false)}
+          tunnelState={tunnelState}
+          vaultReady={vaultReady}
+          logLines={lines}
+        />
+      </div>
+    );
+  }
 
   return (
     <div className="app">
@@ -192,6 +227,7 @@ export default function App() {
               {m.label}
             </button>
           ))}
+          <button onClick={() => setSettingsOpen(true)}>設定</button>
         </nav>
         <div className="side-status">
           {tunnelState && <div>SSHトンネル: {tunnelState}</div>}
@@ -224,17 +260,6 @@ export default function App() {
           )}
           {tab === "password" && <VaultTab settings={settings} log={log} />}
           {tab === "ssh" && <SshTab settings={settings} log={log} />}
-          {tab === "settings" && settings && (
-            <SettingsTab
-              settings={settings}
-              setSettings={setSettings}
-              log={log}
-              appVersion={appVersion}
-              updateState={updateState}
-              onCheckUpdate={() => checkForUpdate(true)}
-              onInstallUpdate={installUpdate}
-            />
-          )}
         </main>
 
         <footer className="log">
@@ -704,7 +729,7 @@ function TunnelStatusView({
   onStart,
 }: {
   log: (m: string) => void;
-  /** 開始前に設定を保存したい場合（設定タブ用） */
+  /** 開始前に設定を保存したい場合（設定画面用） */
   onStart?: () => Promise<void>;
 }) {
   const [status, setStatus] = useState<TunnelStatus | null>(null);
@@ -753,7 +778,7 @@ function TunnelStatusView({
   if (!status || status.state === "disabled") {
     return (
       <p className="hint">
-        SSHトンネル: 無効（設定タブで有効にすると、kagiyaを開いている間だけ自動で接続します）
+        SSHトンネル: 無効（設定で有効にすると、kagiyaを開いている間だけ自動で接続します）
       </p>
     );
   }
@@ -864,7 +889,7 @@ function VaultTab({
     ].filter(Boolean);
     return (
       <p className="hint">
-        設定タブでvaultのURLと個人APIキーを登録してください（{missing.join("、")}）。
+        設定でvaultのURLと個人APIキーを登録してください（{missing.join("、")}）。
         登録したログイン項目は、Bitwardenブラウザ拡張（サーバーURLをvaultに向ける）で
         自動入力できます。
       </p>
@@ -877,7 +902,7 @@ function VaultTab({
       <p className="hint">
         サーバー: {vaultUrl}
         {status?.user_email ? ` / ${status.user_email}` : ""}
-        {status?.has_api_key ? " / 個人APIキー保存済み" : " / 個人APIキー未保存（設定タブ）"}
+        {status?.has_api_key ? " / 個人APIキー保存済み" : " / 個人APIキー未保存（設定）"}
         {status?.unlocked ? " / unlock済み" : " / ロック中"}
       </p>
       <TunnelStatusView log={log} />
@@ -1199,13 +1224,13 @@ function SshTab({ settings, log }: { settings: Settings | null; log: (m: string)
         </div>
       ))}
       {(settings?.servers ?? []).length === 0 && (
-        <p className="hint">設定タブでサーバーを追加してください。</p>
+        <p className="hint">設定でサーバーを追加してください。</p>
       )}
     </section>
   );
 }
 
-function SettingsTab({
+function SettingsScreen({
   settings,
   setSettings,
   log,
@@ -1213,6 +1238,10 @@ function SettingsTab({
   updateState,
   onCheckUpdate,
   onInstallUpdate,
+  onClose,
+  tunnelState,
+  vaultReady,
+  logLines,
 }: {
   settings: Settings;
   setSettings: (s: Settings) => void;
@@ -1221,7 +1250,12 @@ function SettingsTab({
   updateState: UpdateState;
   onCheckUpdate: () => void;
   onInstallUpdate: () => void;
+  onClose: () => void;
+  tunnelState: string;
+  vaultReady: boolean | null;
+  logLines: string[];
 }) {
+  const [category, setCategory] = useState<SettingsCategory>("general");
   const [draft, setDraft] = useState<Settings>(settings);
   const [token, setToken] = useState("");
   const [hasToken, setHasToken] = useState(false);
@@ -1303,328 +1337,410 @@ function SettingsTab({
     setDraft({ ...draft, tunnel: { ...tunnel, ...patch } });
   };
 
+  const categories: { id: SettingsCategory; label: string }[] = [
+    { id: "general", label: "一般" },
+    { id: "github", label: "GitHub" },
+    { id: "vault", label: "vault" },
+    { id: "tunnel", label: "SSHトンネル" },
+    { id: "servers", label: "サーバー" },
+    { id: "update", label: "アップデート" },
+  ];
+  const dirty = JSON.stringify(draft) !== JSON.stringify(settings);
+
   return (
-    <section className="settings">
-      <div className="row">
-        <button onClick={detect}>WSLから自動検出</button>
-        <span className="hint">
-          WSL内のage鍵・暗号化envファイル・ssh configを探して入力欄へ入れます
-        </span>
-      </div>
-      <p className="hint">
-        暗号化envファイルの登録・追加・解除は「env編集」タブで行います（
-        {(draft.env_file_paths ?? []).length}件登録中）。
-      </p>
-      <label>
-        age鍵ファイル（keys.txt）
-        <span className="row">
-          <input
-            value={draft.age_key_path}
-            onChange={(e) => setDraft({ ...draft, age_key_path: e.target.value })}
-            placeholder="C:\\Users\\you\\.config\\sops\\age\\keys.txt"
-          />
-          <button onClick={() => pickFile((p) => setDraft({ ...draft, age_key_path: p }))}>
-            選択
-          </button>
-        </span>
-      </label>
-      <label>
-        SSH鍵フォルダ
-        <span className="row">
-          <input
-            value={draft.ssh_dir}
-            onChange={(e) => setDraft({ ...draft, ssh_dir: e.target.value })}
-            placeholder="C:\\Users\\you\\.ssh"
-          />
-          <button onClick={() => pickDir((p) => setDraft({ ...draft, ssh_dir: p }))}>
-            選択
-          </button>
-        </span>
-      </label>
-
-      <h2>GitHubトークン</h2>
-      <p className="hint">
-        PR作成とSSH鍵登録に使います。必要な権限: repo、admin:public_key。
-        {hasToken ? "（保存済み）" : "（未保存）"}{" "}
-        <a
-          href="#"
-          onClick={(e) => {
-            e.preventDefault();
-            openUrl(
-              "https://github.com/settings/tokens/new?scopes=repo,admin:public_key&description=kagiya",
-            );
-          }}
-        >
-          権限入りの作成ページを開く
-        </a>
-      </p>
-      <span className="row">
-        <input
-          type="password"
-          value={token}
-          onChange={(e) => setToken(e.target.value)}
-          placeholder="ghp_…"
-        />
-        <button onClick={saveToken} disabled={!token}>
-          トークンを保存
-        </button>
-      </span>
-
-      <h2>vault（パスワード保管庫）</h2>
-      <p className="hint">
-        Vaultwarden / Bitwarden互換サーバーへ、ログイン項目を登録するために使います。
-        個人APIキーはvaultのWeb画面「アカウント設定 → セキュリティ → キー →
-        個人APIキー」から確認できます（client_idは「user.」で始まります）。
-        {hasVaultApiKey ? "（保存済み）" : "（未保存）"}
-      </p>
-      <label>
-        vaultのURL
-        <input
-          value={draft.vault_url}
-          onChange={(e) => setDraft({ ...draft, vault_url: e.target.value })}
-          placeholder="例: https://vault.example.com"
-        />
-      </label>
-      <label>
-        個人APIキー client_id
-        {hasVaultApiKey && (
-          <span className="hint">（保存済み。再入力して保存すると上書きします）</span>
-        )}
-        <input
-          value={vaultClientId}
-          onChange={(e) => setVaultClientId(e.target.value)}
-          placeholder={
-            hasVaultApiKey
-              ? "保存済み（変更する場合のみ再入力）"
-              : "user.xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
-          }
-        />
-      </label>
-      <label>
-        個人APIキー client_secret
-        <span className="row">
-          <input
-            type="password"
-            value={vaultClientSecret}
-            onChange={(e) => setVaultClientSecret(e.target.value)}
-            placeholder={
-              hasVaultApiKey
-                ? "保存済み（変更する場合のみ再入力）"
-                : "OSの資格情報ストアへ保存します"
-            }
-            style={{ flex: 1 }}
-          />
+    <>
+      <aside className="sidebar settings-sidebar">
+        <div className="settings-head">
           <button
-            onClick={saveVaultApiKey}
-            disabled={!vaultClientId || !vaultClientSecret}
+            className="settings-close"
+            onClick={onClose}
+            aria-label="設定を閉じる"
+            title="設定を閉じる（Esc）"
           >
-            個人APIキーを保存
+            ×
           </button>
-        </span>
-      </label>
-
-      <h2>SSHトンネル（vaultへの自動接続）</h2>
-      <p className="hint">
-        有効にすると、kagiyaを開いている間だけSSHトンネル（LocalForward）を自動で張り、
-        閉じると切ります。vaultへ直接届かない環境（VPNの代わりにSSH経由で届く場合など）で使います。
-        接続先にssh configのHost名を入れてユーザー名を空欄にすると、configの設定がそのまま使えます。
-        鍵にパスフレーズが付いている場合は対話入力をしないため、ssh-agentへの登録か
-        パスフレーズなしの鍵が必要です。変更は「設定を保存」で反映されます。
-      </p>
-      <label className="row">
-        <input
-          type="checkbox"
-          checked={tunnel.enabled}
-          onChange={(e) => updateTunnel({ enabled: e.target.checked })}
-        />
-        アプリ起動中にSSHトンネルを自動接続する
-      </label>
-      <label>
-        SSH接続先（ホスト名、またはssh configのHost名）
-        <input
-          value={tunnel.host}
-          onChange={(e) => updateTunnel({ host: e.target.value })}
-          placeholder="例: server.example.com（またはssh configの名前）"
-        />
-      </label>
-      <label>
-        ユーザー名（任意。空欄ならssh configの名前として接続）
-        <input
-          value={tunnel.user}
-          onChange={(e) => updateTunnel({ user: e.target.value })}
-          placeholder="例: you"
-        />
-      </label>
-      <label>
-        秘密鍵ファイル（任意）
-        <span className="row">
-          <input
-            value={tunnel.identity_file}
-            onChange={(e) => updateTunnel({ identity_file: e.target.value })}
-            placeholder="例: C:\\Users\\you\\.ssh\\id_ed25519_server"
-          />
-          <button
-            onClick={() => pickFile((p) => updateTunnel({ identity_file: p }))}
-          >
-            選択
-          </button>
-        </span>
-      </label>
-      <div className="row">
-        <label>
-          ローカルポート
-          <input
-            type="number"
-            value={tunnel.local_port}
-            onChange={(e) =>
-              updateTunnel({ local_port: Number(e.target.value) || 443 })
-            }
-          />
-        </label>
-        <label>
-          転送先ホスト（SSHサーバーから見た宛先）
-          <input
-            value={tunnel.remote_host}
-            onChange={(e) => updateTunnel({ remote_host: e.target.value })}
-            placeholder="例: 127.0.0.1"
-          />
-        </label>
-        <label>
-          転送先ポート
-          <input
-            type="number"
-            value={tunnel.remote_port}
-            onChange={(e) =>
-              updateTunnel({ remote_port: Number(e.target.value) || 8443 })
-            }
-          />
-        </label>
-      </div>
-      <p className="hint">
-        ローカルポート443はWindowsでは管理者権限が必要な場合があります。
-        開けない場合はkagiyaを管理者として実行するか、ローカルポートを別の番号（例:
-        8443）に変えてvaultのURLも合わせてください。既に手動トンネル等で接続できる場合は、
-        エラーにせずそのまま使います。
-      </p>
-      <TunnelStatusView
-        log={log}
-        onStart={async () => {
-          await api.saveSettings(draft);
-          setSettings(draft);
-        }}
-      />
-
-      <h2>サーバー</h2>
-      {draft.servers.map((s, i) => (
-        <div key={i} className="server-edit">
-          <input
-            value={s.name}
-            placeholder="名前（例: server1）"
-            onChange={(e) => updateServer(i, { name: e.target.value })}
-          />
-          <input
-            value={s.host}
-            placeholder="ホスト（例: 192.168.1.10、またはssh configの名前）"
-            onChange={(e) => updateServer(i, { host: e.target.value })}
-          />
-          <input
-            value={s.user}
-            placeholder="ユーザー（空欄ならssh configの名前として接続）"
-            onChange={(e) => updateServer(i, { user: e.target.value })}
-          />
-          <input
-            type="number"
-            value={s.port}
-            onChange={(e) => updateServer(i, { port: Number(e.target.value) || 22 })}
-          />
-          <span className="row">
-            <input
-              value={s.identity_file}
-              placeholder="接続に使う秘密鍵"
-              onChange={(e) => updateServer(i, { identity_file: e.target.value })}
-            />
-            <button onClick={() => pickFile((p) => updateServer(i, { identity_file: p }))}>
-              選択
+          <h1>設定</h1>
+        </div>
+        <nav className="side-nav">
+          {categories.map((c) => (
+            <button
+              key={c.id}
+              className={category === c.id ? "active" : ""}
+              onClick={() => setCategory(c.id)}
+            >
+              {c.label}
             </button>
-          </span>
-          <button
-            onClick={() =>
-              setDraft({ ...draft, servers: draft.servers.filter((_, j) => j !== i) })
-            }
-          >
-            削除
-          </button>
-        </div>
-      ))}
-      <div className="row">
-        <button
-          onClick={() =>
-            setDraft({
-              ...draft,
-              servers: [
-                ...draft.servers,
-                { name: "", host: "", user: "", port: 22, identity_file: "" },
-              ],
-            })
-          }
-        >
-          サーバーを追加
-        </button>
-        <button className="primary" onClick={save}>
-          設定を保存
-        </button>
-      </div>
-
-      <h2>アップデート</h2>
-      <p className="hint">現在のバージョン: {appVersion || "…"}</p>
-      <div className="row">
-        <button
-          onClick={onCheckUpdate}
-          disabled={
-            updateState.kind === "checking" ||
-            updateState.kind === "downloading" ||
-            updateState.kind === "installing"
-          }
-        >
-          アップデートを確認
-        </button>
-        {updateState.kind === "checking" && <span className="hint">確認中…</span>}
-        {updateState.kind === "latest" && <span className="hint">最新版です</span>}
-        {updateState.kind === "error" && (
-          <span className="dirty">確認に失敗しました: {updateState.message}</span>
-        )}
-      </div>
-      {updateState.kind === "available" && (
-        <div>
-          <p>
-            新しいバージョン <strong>{updateState.update.version}</strong> があります
-            （現在: {updateState.update.currentVersion}）
-          </p>
-          {updateState.update.body && (
-            <pre className="release-notes">{updateState.update.body}</pre>
+          ))}
+        </nav>
+        <div className="side-status">
+          {tunnelState && <div>SSHトンネル: {tunnelState}</div>}
+          {vaultReady !== null && (
+            <div>vault: {vaultReady ? "登録済み" : "未登録"}</div>
           )}
-          <button className="primary" onClick={onInstallUpdate}>
-            ダウンロードして更新
+          {appVersion && <div>バージョン {appVersion}</div>}
+          {updateState.kind === "available" && (
+            <div className="update">
+              新しいバージョン {updateState.update.version} があります
+            </div>
+          )}
+          {dirty && <div className="dirty">● 未保存の変更があります</div>}
+          <button className="primary" onClick={save}>
+            設定を保存
           </button>
         </div>
-      )}
-      {updateState.kind === "downloading" && (
-        <div>
-          <p className="hint">
-            {updateState.version} をダウンロード中…
-            {updateState.percent !== null ? ` ${updateState.percent}%` : ""}
-          </p>
-          <div className="progress">
-            <div
-              className="progress-bar"
-              style={{ width: `${updateState.percent ?? 0}%` }}
+      </aside>
+      <div className="content">
+        <main>
+          <section className="settings">
+            {category === "general" && (
+              <>
+            <div className="row">
+              <button onClick={detect}>WSLから自動検出</button>
+              <span className="hint">
+                WSL内のage鍵・暗号化envファイル・ssh configを探して入力欄へ入れます
+              </span>
+            </div>
+            <p className="hint">
+              暗号化envファイルの登録・追加・解除は「env編集」で行います（
+              {(draft.env_file_paths ?? []).length}件登録中）。
+            </p>
+            <label>
+              age鍵ファイル（keys.txt）
+              <span className="row">
+                <input
+                  value={draft.age_key_path}
+                  onChange={(e) => setDraft({ ...draft, age_key_path: e.target.value })}
+                  placeholder="C:\\Users\\you\\.config\\sops\\age\\keys.txt"
+                />
+                <button onClick={() => pickFile((p) => setDraft({ ...draft, age_key_path: p }))}>
+                  選択
+                </button>
+              </span>
+            </label>
+            <label>
+              SSH鍵フォルダ
+              <span className="row">
+                <input
+                  value={draft.ssh_dir}
+                  onChange={(e) => setDraft({ ...draft, ssh_dir: e.target.value })}
+                  placeholder="C:\\Users\\you\\.ssh"
+                />
+                <button onClick={() => pickDir((p) => setDraft({ ...draft, ssh_dir: p }))}>
+                  選択
+                </button>
+              </span>
+            </label>
+
+              </>
+            )}
+            {category === "github" && (
+              <>
+            <h2>GitHubトークン</h2>
+            <p className="hint">
+              PR作成とSSH鍵登録に使います。必要な権限: repo、admin:public_key。
+              {hasToken ? "（保存済み）" : "（未保存）"}{" "}
+              <a
+                href="#"
+                onClick={(e) => {
+                  e.preventDefault();
+                  openUrl(
+                    "https://github.com/settings/tokens/new?scopes=repo,admin:public_key&description=kagiya",
+                  );
+                }}
+              >
+                権限入りの作成ページを開く
+              </a>
+            </p>
+            <span className="row">
+              <input
+                type="password"
+                value={token}
+                onChange={(e) => setToken(e.target.value)}
+                placeholder="ghp_…"
+              />
+              <button onClick={saveToken} disabled={!token}>
+                トークンを保存
+              </button>
+            </span>
+
+              </>
+            )}
+            {category === "vault" && (
+              <>
+            <h2>vault（パスワード保管庫）</h2>
+            <p className="hint">
+              Vaultwarden / Bitwarden互換サーバーへ、ログイン項目を登録するために使います。
+              個人APIキーはvaultのWeb画面「アカウント設定 → セキュリティ → キー →
+              個人APIキー」から確認できます（client_idは「user.」で始まります）。
+              {hasVaultApiKey ? "（保存済み）" : "（未保存）"}
+            </p>
+            <label>
+              vaultのURL
+              <input
+                value={draft.vault_url}
+                onChange={(e) => setDraft({ ...draft, vault_url: e.target.value })}
+                placeholder="例: https://vault.example.com"
+              />
+            </label>
+            <label>
+              個人APIキー client_id
+              {hasVaultApiKey && (
+                <span className="hint">（保存済み。再入力して保存すると上書きします）</span>
+              )}
+              <input
+                value={vaultClientId}
+                onChange={(e) => setVaultClientId(e.target.value)}
+                placeholder={
+                  hasVaultApiKey
+                    ? "保存済み（変更する場合のみ再入力）"
+                    : "user.xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+                }
+              />
+            </label>
+            <label>
+              個人APIキー client_secret
+              <span className="row">
+                <input
+                  type="password"
+                  value={vaultClientSecret}
+                  onChange={(e) => setVaultClientSecret(e.target.value)}
+                  placeholder={
+                    hasVaultApiKey
+                      ? "保存済み（変更する場合のみ再入力）"
+                      : "OSの資格情報ストアへ保存します"
+                  }
+                  style={{ flex: 1 }}
+                />
+                <button
+                  onClick={saveVaultApiKey}
+                  disabled={!vaultClientId || !vaultClientSecret}
+                >
+                  個人APIキーを保存
+                </button>
+              </span>
+            </label>
+
+              </>
+            )}
+            {category === "tunnel" && (
+              <>
+            <h2>SSHトンネル（vaultへの自動接続）</h2>
+            <p className="hint">
+              有効にすると、kagiyaを開いている間だけSSHトンネル（LocalForward）を自動で張り、
+              閉じると切ります。vaultへ直接届かない環境（VPNの代わりにSSH経由で届く場合など）で使います。
+              接続先にssh configのHost名を入れてユーザー名を空欄にすると、configの設定がそのまま使えます。
+              鍵にパスフレーズが付いている場合は対話入力をしないため、ssh-agentへの登録か
+              パスフレーズなしの鍵が必要です。変更は「設定を保存」で反映されます。
+            </p>
+            <label className="row">
+              <input
+                type="checkbox"
+                checked={tunnel.enabled}
+                onChange={(e) => updateTunnel({ enabled: e.target.checked })}
+              />
+              アプリ起動中にSSHトンネルを自動接続する
+            </label>
+            <label>
+              SSH接続先（ホスト名、またはssh configのHost名）
+              <input
+                value={tunnel.host}
+                onChange={(e) => updateTunnel({ host: e.target.value })}
+                placeholder="例: server.example.com（またはssh configの名前）"
+              />
+            </label>
+            <label>
+              ユーザー名（任意。空欄ならssh configの名前として接続）
+              <input
+                value={tunnel.user}
+                onChange={(e) => updateTunnel({ user: e.target.value })}
+                placeholder="例: you"
+              />
+            </label>
+            <label>
+              秘密鍵ファイル（任意）
+              <span className="row">
+                <input
+                  value={tunnel.identity_file}
+                  onChange={(e) => updateTunnel({ identity_file: e.target.value })}
+                  placeholder="例: C:\\Users\\you\\.ssh\\id_ed25519_server"
+                />
+                <button
+                  onClick={() => pickFile((p) => updateTunnel({ identity_file: p }))}
+                >
+                  選択
+                </button>
+              </span>
+            </label>
+            <div className="row">
+              <label>
+                ローカルポート
+                <input
+                  type="number"
+                  value={tunnel.local_port}
+                  onChange={(e) =>
+                    updateTunnel({ local_port: Number(e.target.value) || 443 })
+                  }
+                />
+              </label>
+              <label>
+                転送先ホスト（SSHサーバーから見た宛先）
+                <input
+                  value={tunnel.remote_host}
+                  onChange={(e) => updateTunnel({ remote_host: e.target.value })}
+                  placeholder="例: 127.0.0.1"
+                />
+              </label>
+              <label>
+                転送先ポート
+                <input
+                  type="number"
+                  value={tunnel.remote_port}
+                  onChange={(e) =>
+                    updateTunnel({ remote_port: Number(e.target.value) || 8443 })
+                  }
+                />
+              </label>
+            </div>
+            <p className="hint">
+              ローカルポート443はWindowsでは管理者権限が必要な場合があります。
+              開けない場合はkagiyaを管理者として実行するか、ローカルポートを別の番号（例:
+              8443）に変えてvaultのURLも合わせてください。既に手動トンネル等で接続できる場合は、
+              エラーにせずそのまま使います。
+            </p>
+            <TunnelStatusView
+              log={log}
+              onStart={async () => {
+                await api.saveSettings(draft);
+                setSettings(draft);
+              }}
             />
-          </div>
-        </div>
-      )}
-      {updateState.kind === "installing" && (
-        <p className="hint">{updateState.version} をインストール中…完了後に再起動します</p>
-      )}
-    </section>
+
+              </>
+            )}
+            {category === "servers" && (
+              <>
+            <h2>サーバー</h2>
+            {draft.servers.map((s, i) => (
+              <div key={i} className="server-edit">
+                <input
+                  value={s.name}
+                  placeholder="名前（例: server1）"
+                  onChange={(e) => updateServer(i, { name: e.target.value })}
+                />
+                <input
+                  value={s.host}
+                  placeholder="ホスト（例: 192.168.1.10、またはssh configの名前）"
+                  onChange={(e) => updateServer(i, { host: e.target.value })}
+                />
+                <input
+                  value={s.user}
+                  placeholder="ユーザー（空欄ならssh configの名前として接続）"
+                  onChange={(e) => updateServer(i, { user: e.target.value })}
+                />
+                <input
+                  type="number"
+                  value={s.port}
+                  onChange={(e) => updateServer(i, { port: Number(e.target.value) || 22 })}
+                />
+                <span className="row">
+                  <input
+                    value={s.identity_file}
+                    placeholder="接続に使う秘密鍵"
+                    onChange={(e) => updateServer(i, { identity_file: e.target.value })}
+                  />
+                  <button onClick={() => pickFile((p) => updateServer(i, { identity_file: p }))}>
+                    選択
+                  </button>
+                </span>
+                <button
+                  onClick={() =>
+                    setDraft({ ...draft, servers: draft.servers.filter((_, j) => j !== i) })
+                  }
+                >
+                  削除
+                </button>
+              </div>
+            ))}
+            <div className="row">
+              <button
+                onClick={() =>
+                  setDraft({
+                    ...draft,
+                    servers: [
+                      ...draft.servers,
+                      { name: "", host: "", user: "", port: 22, identity_file: "" },
+                    ],
+                  })
+                }
+              >
+                サーバーを追加
+              </button>
+            </div>
+
+              </>
+            )}
+            {category === "update" && (
+              <>
+            <h2>アップデート</h2>
+            <p className="hint">現在のバージョン: {appVersion || "…"}</p>
+            <div className="row">
+              <button
+                onClick={onCheckUpdate}
+                disabled={
+                  updateState.kind === "checking" ||
+                  updateState.kind === "downloading" ||
+                  updateState.kind === "installing"
+                }
+              >
+                アップデートを確認
+              </button>
+              {updateState.kind === "checking" && <span className="hint">確認中…</span>}
+              {updateState.kind === "latest" && <span className="hint">最新版です</span>}
+              {updateState.kind === "error" && (
+                <span className="dirty">確認に失敗しました: {updateState.message}</span>
+              )}
+            </div>
+            {updateState.kind === "available" && (
+              <div>
+                <p>
+                  新しいバージョン <strong>{updateState.update.version}</strong> があります
+                  （現在: {updateState.update.currentVersion}）
+                </p>
+                {updateState.update.body && (
+                  <pre className="release-notes">{updateState.update.body}</pre>
+                )}
+                <button className="primary" onClick={onInstallUpdate}>
+                  ダウンロードして更新
+                </button>
+              </div>
+            )}
+            {updateState.kind === "downloading" && (
+              <div>
+                <p className="hint">
+                  {updateState.version} をダウンロード中…
+                  {updateState.percent !== null ? ` ${updateState.percent}%` : ""}
+                </p>
+                <div className="progress">
+                  <div
+                    className="progress-bar"
+                    style={{ width: `${updateState.percent ?? 0}%` }}
+                  />
+                </div>
+              </div>
+            )}
+            {updateState.kind === "installing" && (
+              <p className="hint">{updateState.version} をインストール中…完了後に再起動します</p>
+            )}
+              </>
+            )}
+          </section>
+        </main>
+        <footer className="log">
+          {logLines.map((l, i) => (
+            <div key={i}>{l}</div>
+          ))}
+        </footer>
+      </div>
+    </>
   );
 }
