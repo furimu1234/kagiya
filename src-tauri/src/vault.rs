@@ -534,6 +534,25 @@ mod tests {
     }
 
     #[test]
+    fn sync_plain_text_success_is_ok() {
+        // bw sync 成功時はJSONではなく平文が返る。成功として扱うこと
+        assert!(sync_result(true, "Syncing complete.", "").is_ok());
+        assert!(sync_result(true, "", "").is_ok());
+    }
+
+    #[test]
+    fn sync_failure_reports_reason() {
+        let err = sync_result(false, "Syncing failed: {\"message\":\"x\"}", "").unwrap_err();
+        assert!(err.contains("Syncing failed"), "{err}");
+        let err = sync_result(false, "", "Not authenticated.").unwrap_err();
+        assert!(err.contains("Not authenticated."), "{err}");
+        // stderrがあればそちらを優先する
+        let err = sync_result(false, "stdout側", "stderr側").unwrap_err();
+        assert!(err.contains("stderr側"), "{err}");
+        assert_eq!(sync_result(false, "", "").unwrap_err(), "syncに失敗しました");
+    }
+
+    #[test]
     fn host_extraction() {
         assert_eq!(host_of("https://example.com/login"), "example.com");
         assert_eq!(host_of("https://vault.example.com:8443/"), "vault.example.com");
@@ -609,8 +628,27 @@ fn vault_save_item_inner(app: tauri::AppHandle, item: Value) -> Result<Value, St
         .to_string();
     let encoded = bw_encode(&app, &item)?;
     let saved = save_encoded_item(&app, &id, &encoded)?;
-    let _ = bw_json(&app, &["sync"], None);
+    let _ = bw_sync(&app);
     Ok(saved)
+}
+
+/// bw sync の結果判定。成功時はJSONではなく平文「Syncing complete.」が
+/// 返るため、bw_jsonを通すと成功でも応答パース失敗になる。終了コードで
+/// 判定し、失敗理由はstderr、無ければstdout（「Syncing failed: ...」等）を出す。
+fn sync_result(success: bool, stdout: &str, stderr: &str) -> Result<(), String> {
+    if success {
+        return Ok(());
+    }
+    let reason = if stderr.trim().is_empty() {
+        stdout.trim()
+    } else {
+        stderr.trim()
+    };
+    if reason.is_empty() {
+        Err("syncに失敗しました".to_string())
+    } else {
+        Err(format!("syncに失敗しました: {reason}"))
+    }
 }
 
 /// 応答がJSONではないため、bw_jsonを通さず成否だけを見る
@@ -618,10 +656,7 @@ pub(crate) fn bw_sync(app: &tauri::AppHandle) -> Result<(), String> {
     crate::tunnel::ensure_for_vault(app)?;
     let session = session_token()?;
     let out = run_bw(app, &["sync"], &[("BW_SESSION", &session)], None)?;
-    if !out.success {
-        return Err(format!("syncに失敗しました: {}", out.stderr));
-    }
-    Ok(())
+    sync_result(out.success, &out.stdout, &out.stderr)
 }
 
 /// base64化済みの項目を登録（idが空）または編集する。syncは呼び出し側で行う
@@ -640,13 +675,13 @@ fn vault_delete_item_inner(app: tauri::AppHandle, id: String, permanent: bool) -
     } else {
         bw_json(&app, &["delete", "item", &id], None)?;
     }
-    let _ = bw_json(&app, &["sync"], None);
+    let _ = bw_sync(&app);
     Ok(())
 }
 
 fn vault_restore_item_inner(app: tauri::AppHandle, id: String) -> Result<(), String> {
     bw_json(&app, &["restore", "item", &id], None)?;
-    let _ = bw_json(&app, &["sync"], None);
+    let _ = bw_sync(&app);
     Ok(())
 }
 
@@ -662,8 +697,7 @@ fn vault_get_totp_inner(app: tauri::AppHandle, id: String) -> Result<String, Str
 }
 
 fn vault_sync_inner(app: tauri::AppHandle) -> Result<(), String> {
-    bw_json(&app, &["sync"], None)?;
-    Ok(())
+    bw_sync(&app)
 }
 
 #[tauri::command]
