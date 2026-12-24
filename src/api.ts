@@ -7,6 +7,9 @@ import type {
   SshKeyInfo,
   GithubKey,
   DeployStatus,
+  VaultStatus,
+  VaultLoginItem,
+  VaultDuplicate,
 } from "./types";
 
 export const api = {
@@ -18,13 +21,14 @@ export const api = {
   hasGithubToken: () => invoke<boolean>("has_github_token"),
   detectSetup: () => invoke<DetectedSetup>("detect_setup"),
 
-  envListFiles: () => invoke<string[]>("env_list_files"),
+  envScanDir: (dir: string) => invoke<string[]>("env_scan_dir", { dir }),
   envLoad: (file: string) => invoke<EnvLoadResult>("env_load", { file }),
   envSave: (file: string, vars: EnvVar[]) =>
     invoke<string[]>("env_save", { file, vars }),
   envCreatePr: (file: string, title: string, body: string) =>
     invoke<string>("env_create_pr", { file, title, body }),
-  deployStatus: () => invoke<DeployStatus>("deploy_status"),
+  deployStatus: (file: string) =>
+    invoke<DeployStatus>("deploy_status", { file }),
 
   sshListKeys: () => invoke<SshKeyInfo[]>("ssh_list_keys"),
   sshGenerate: (name: string, comment: string) =>
@@ -39,4 +43,15 @@ export const api = {
     invoke<string>("server_distribute", { serverName, publicKey }),
   serverRemove: (serverName: string, publicKey: string) =>
     invoke<string>("server_remove", { serverName, publicKey }),
+
+  vaultStatus: () => invoke<VaultStatus>("vault_status"),
+  vaultSetApiKey: (clientId: string, clientSecret: string) =>
+    invoke<void>("vault_set_api_key", { clientId, clientSecret }),
+  vaultConnect: (masterPassword: string) =>
+    invoke<string>("vault_connect", { masterPassword }),
+  vaultLock: () => invoke<void>("vault_lock"),
+  vaultFindDuplicates: (name: string, url: string) =>
+    invoke<VaultDuplicate[]>("vault_find_duplicates", { name, url }),
+  vaultCreateLogin: (item: VaultLoginItem) =>
+    invoke<string>("vault_create_login", { item }),
 };

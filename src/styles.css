@@ -271,3 +271,43 @@ select {
   background: var(--surface);
   max-width: 640px;
 }
+
+.file-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px 0;
+}
+
+.file-item {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+}
+
+.file-item .file-main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  text-align: left;
+  padding: 7px 10px;
+}
+
+.file-item.selected .file-main {
+  border-color: var(--accent);
+  background: var(--changed);
+}
+
+.file-label {
+  font-weight: 600;
+  font-family: Consolas, monospace;
+}
+
+.file-path {
+  color: var(--muted);
+  font-size: 12px;
+  font-family: Consolas, monospace;
+  word-break: break-all;
+}

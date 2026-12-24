@@ -15,16 +15,24 @@ pub struct ServerConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
+    /// 旧形式（v0.2.x）: リポジトリの場所。env_file_paths への移行のためだけに残す
+    #[serde(default)]
     pub repo_path: String,
-    /// 旧形式（単一ファイル）。env_files への移行と旧版互換のため残す
+    /// 旧形式（v0.2.x）: 単一envファイル（リポジトリ相対パス）
     #[serde(default)]
     pub env_file: String,
-    /// 登録済みの暗号化envファイル（リポジトリからの相対パス）。複数登録できる
+    /// 旧形式（v0.2.x）: envファイル一覧（リポジトリ相対パス）
     #[serde(default)]
     pub env_files: Vec<String>,
+    /// 登録済みの暗号化envファイル（絶対パス。WSL UNCパス含む）。複数登録できる
+    #[serde(default)]
+    pub env_file_paths: Vec<String>,
     pub age_key_path: String,
     pub ssh_dir: String,
     pub servers: Vec<ServerConfig>,
+    /// vault（Vaultwarden / Bitwarden互換サーバー）のURL。秘密ではないので平文で保存する
+    #[serde(default)]
+    pub vault_url: String,
 }
 
 impl Default for Settings {
@@ -32,8 +40,9 @@ impl Default for Settings {
         let home = home_dir();
         Settings {
             repo_path: String::new(),
-            env_file: "secrets/app.sops.env".to_string(),
-            env_files: vec!["secrets/app.sops.env".to_string()],
+            env_file: String::new(),
+            env_files: Vec::new(),
+            env_file_paths: Vec::new(),
             age_key_path: home
                 .join(".config")
                 .join("sops")
@@ -43,6 +52,7 @@ impl Default for Settings {
                 .to_string(),
             ssh_dir: home.join(".ssh").to_string_lossy().to_string(),
             servers: Vec::new(),
+            vault_url: String::new(),
         }
     }
 }
@@ -75,22 +85,53 @@ pub fn load(app: &tauri::AppHandle) -> Result<Settings, String> {
     Ok(s)
 }
 
-/// env_files の正規化: 空白除去・重複除去。旧形式の env_file しか無ければ取り込む
+/// パスが絶対パス（Windowsドライブ・UNC・POSIX）かどうか
+fn is_absolute_path(p: &str) -> bool {
+    let p = p.trim();
+    p.starts_with('/')
+        || p.starts_with("\\\\")
+        || (p.len() >= 3
+            && p.as_bytes()[1] == b':'
+            && (p.as_bytes()[2] == b'\\' || p.as_bytes()[2] == b'/'))
+}
+
+/// env_file_paths の正規化と、旧形式（repo_path＋相対パス）からの移行
 fn normalize(s: &mut Settings) {
-    let mut files: Vec<String> = Vec::new();
-    for f in &s.env_files {
-        let f = f.trim().replace('\\', "/");
-        if !f.is_empty() && !files.contains(&f) {
-            files.push(f);
+    let mut paths: Vec<String> = Vec::new();
+    let push = |p: &str, paths: &mut Vec<String>| {
+        let p = p.trim().to_string();
+        if !p.is_empty() && !paths.contains(&p) {
+            paths.push(p);
+        }
+    };
+    for p in &s.env_file_paths {
+        push(p, &mut paths);
+    }
+    // 旧形式の移行: env_files（相対パス）を repo_path と結合して絶対パス化する
+    let legacy: Vec<String> = if s.env_files.is_empty() && !s.env_file.trim().is_empty() {
+        vec![s.env_file.clone()]
+    } else {
+        s.env_files.clone()
+    };
+    for f in &legacy {
+        let f = f.trim();
+        if f.is_empty() {
+            continue;
+        }
+        if is_absolute_path(f) {
+            push(f, &mut paths);
+        } else if !s.repo_path.trim().is_empty() {
+            // Windows/UNCパスは区切りをバックスラッシュに揃えて文字列で結合する
+            let repo = s.repo_path.trim().trim_end_matches(['\\', '/']);
+            let joined = if repo.contains('\\') {
+                format!("{}\\{}", repo, f.replace('/', "\\"))
+            } else {
+                format!("{}/{}", repo, f.replace('\\', "/"))
+            };
+            push(&joined, &mut paths);
         }
     }
-    if files.is_empty() && !s.env_file.trim().is_empty() {
-        files.push(s.env_file.trim().replace('\\', "/"));
-    }
-    s.env_files = files;
-    if let Some(first) = s.env_files.first() {
-        s.env_file = first.clone();
-    }
+    s.env_file_paths = paths;
 }
 
 #[tauri::command]
@@ -110,21 +151,30 @@ pub fn save_settings(app: tauri::AppHandle, mut settings: Settings) -> Result<()
 const KEYRING_SERVICE: &str = "kagiya";
 const KEYRING_USER: &str = "github-pat";
 
-pub fn github_token() -> Result<String, String> {
-    let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
+pub fn keyring_get(user: &str) -> Result<String, String> {
+    let entry = keyring::Entry::new(KEYRING_SERVICE, user)
         .map_err(|e| format!("資格情報ストアを開けません: {e}"))?;
     entry
         .get_password()
+        .map_err(|_| "未保存です".to_string())
+}
+
+pub fn keyring_set(user: &str, value: &str) -> Result<(), String> {
+    let entry = keyring::Entry::new(KEYRING_SERVICE, user)
+        .map_err(|e| format!("資格情報ストアを開けません: {e}"))?;
+    entry
+        .set_password(value)
+        .map_err(|e| format!("資格情報を保存できません: {e}"))
+}
+
+pub fn github_token() -> Result<String, String> {
+    keyring_get(KEYRING_USER)
         .map_err(|_| "GitHubトークンが未保存です。設定タブで保存してください".to_string())
 }
 
 #[tauri::command]
 pub fn set_github_token(token: String) -> Result<(), String> {
-    let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
-        .map_err(|e| format!("資格情報ストアを開けません: {e}"))?;
-    entry
-        .set_password(&token)
-        .map_err(|e| format!("トークンを保存できません: {e}"))
+    keyring_set(KEYRING_USER, &token)
 }
 
 #[tauri::command]
@@ -134,10 +184,10 @@ pub fn has_github_token() -> bool {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DetectedSetup {
-    pub repo_path: Option<String>,
     pub age_key_path: Option<String>,
     pub ssh_dir: Option<String>,
-    pub env_files: Vec<String>,
+    /// 見つけた暗号化envファイル（絶対パス）
+    pub env_file_paths: Vec<String>,
     pub servers: Vec<ServerConfig>,
     pub notes: Vec<String>,
 }
@@ -165,20 +215,27 @@ fn parse_ssh_config_aliases(text: &str) -> Vec<String> {
     aliases
 }
 
-/// ホーム配下を浅く走査し、.sops.yaml と *.sops.env を持つリポジトリを探す
-fn find_sops_repo(home_unc: &str) -> Option<(String, Vec<String>)> {
+/// ホーム配下を浅く走査し、.sops.yaml と *.sops.env を持つ場所からenvファイル候補を集める
+fn find_env_file_candidates(home_unc: &str) -> Vec<String> {
     let skip = ["node_modules", "target", "dist"];
     let mut queue: Vec<(PathBuf, usize)> = vec![(PathBuf::from(home_unc), 0)];
     let mut visited = 0usize;
+    let mut candidates: Vec<String> = Vec::new();
     while let Some((dir, depth)) = queue.pop() {
         visited += 1;
         if visited > 2000 {
             break;
         }
         if depth > 0 && dir.join(".sops.yaml").exists() {
-            let env_files = crate::env::scan_env_files(&dir.to_string_lossy());
-            if !env_files.is_empty() {
-                return Some((dir.to_string_lossy().to_string(), env_files));
+            for rel in crate::env::scan_env_files(&dir.to_string_lossy()) {
+                let abs = dir.join(rel.replace('/', "\\"));
+                let abs = abs.to_string_lossy().to_string();
+                if !candidates.contains(&abs) {
+                    candidates.push(abs);
+                }
+            }
+            if !candidates.is_empty() {
+                return candidates;
             }
         }
         if depth >= 3 {
@@ -197,17 +254,16 @@ fn find_sops_repo(home_unc: &str) -> Option<(String, Vec<String>)> {
             }
         }
     }
-    None
+    candidates
 }
 
-/// WSL の中から age 鍵・リポジトリ・SSH 設定を探して、初回設定の候補を返す
+/// WSL の中から age 鍵・envファイル・SSH 設定を探して、初回設定の候補を返す
 #[tauri::command]
 pub fn detect_setup() -> DetectedSetup {
     let mut found = DetectedSetup {
-        repo_path: None,
         age_key_path: None,
         ssh_dir: None,
-        env_files: Vec::new(),
+        env_file_paths: Vec::new(),
         servers: Vec::new(),
         notes: Vec::new(),
     };
@@ -227,20 +283,15 @@ pub fn detect_setup() -> DetectedSetup {
             }
         }
 
-        if found.repo_path.is_none() {
+        if found.env_file_paths.is_empty() {
             let home_unc = wsl::unc_for(&distro, &home);
-            if let Some((repo_unc, env_files)) = find_sops_repo(&home_unc) {
-                found
-                    .notes
-                    .push(format!("WSL（{distro}）のリポジトリを見つけました"));
-                if !env_files.is_empty() {
-                    found.notes.push(format!(
-                        "暗号化envファイルを{}件見つけました",
-                        env_files.len()
-                    ));
-                }
-                found.env_files = env_files;
-                found.repo_path = Some(repo_unc);
+            let candidates = find_env_file_candidates(&home_unc);
+            if !candidates.is_empty() {
+                found.notes.push(format!(
+                    "WSL（{distro}）で暗号化envファイルを{}件見つけました",
+                    candidates.len()
+                ));
+                found.env_file_paths = candidates;
             }
         }
 
@@ -270,7 +321,7 @@ pub fn detect_setup() -> DetectedSetup {
             }
         }
 
-        if found.repo_path.is_some() && found.age_key_path.is_some() {
+        if !found.env_file_paths.is_empty() && found.age_key_path.is_some() {
             break;
         }
     }
@@ -288,4 +339,44 @@ pub fn detect_setup() -> DetectedSetup {
             .push("自動検出では見つかりませんでした。手動で指定してください".to_string());
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrates_legacy_repo_relative_env_files() {
+        let mut s = Settings {
+            repo_path: r"\\wsl.localhost\Ubuntu\home\you\projects\my-app".to_string(),
+            env_file: "secrets/app.sops.env".to_string(),
+            env_files: vec!["secrets/app.sops.env".to_string(), "web.sops.env".to_string()],
+            ..Settings::default()
+        };
+        normalize(&mut s);
+        assert_eq!(
+            s.env_file_paths,
+            vec![
+                r"\\wsl.localhost\Ubuntu\home\you\projects\my-app\secrets\app.sops.env"
+                    .to_string(),
+                r"\\wsl.localhost\Ubuntu\home\you\projects\my-app\web.sops.env".to_string(),
+            ]
+        );
+        // 二度目の正規化でも増えない
+        normalize(&mut s);
+        assert_eq!(s.env_file_paths.len(), 2);
+    }
+
+    #[test]
+    fn keeps_absolute_paths_and_dedups() {
+        let mut s = Settings {
+            env_file_paths: vec![
+                r"C:\Users\you\projects\my-app\secrets\app.sops.env".to_string(),
+                r"C:\Users\you\projects\my-app\secrets\app.sops.env".to_string(),
+            ],
+            ..Settings::default()
+        };
+        normalize(&mut s);
+        assert_eq!(s.env_file_paths.len(), 1);
+    }
 }

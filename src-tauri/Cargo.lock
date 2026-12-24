@@ -2280,7 +2280,7 @@ dependencies = [
 
 [[package]]
 name = "kagiya"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "keyring",
  "rand 0.8.8",

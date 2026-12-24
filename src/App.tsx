@@ -13,27 +13,33 @@ import type {
   GithubKey,
   DeployStatus,
   ServerConfig,
+  VaultStatus,
+  VaultDuplicate,
 } from "./types";
 
-type Tab = "env" | "ssh" | "settings";
+type Tab = "env" | "password" | "ssh" | "settings";
 
 function mergeDetected(base: Settings, d: DetectedSetup): Settings {
   const servers = [...base.servers];
   for (const sv of d.servers) {
     if (!servers.some((s) => s.name === sv.name)) servers.push(sv);
   }
-  const envFiles = [...(base.env_files ?? [])];
-  for (const f of d.env_files ?? []) {
-    if (!envFiles.includes(f)) envFiles.push(f);
+  const envFilePaths = [...(base.env_file_paths ?? [])];
+  for (const f of d.env_file_paths ?? []) {
+    if (!envFilePaths.includes(f)) envFilePaths.push(f);
   }
   return {
     ...base,
-    repo_path: base.repo_path || d.repo_path || "",
     age_key_path: d.age_key_path || base.age_key_path,
     ssh_dir: d.ssh_dir || base.ssh_dir,
-    env_files: envFiles,
+    env_file_paths: envFilePaths,
     servers,
   };
+}
+
+function fileLabel(path: string): string {
+  const parts = path.replace(/\\/g, "/").split("/").filter(Boolean);
+  return parts.slice(-2).join("/");
 }
 
 type UpdateState =
@@ -115,16 +121,16 @@ export default function App() {
     (async () => {
       try {
         const s = await api.getSettings();
-        if (!s.repo_path) {
+        if ((s.env_file_paths ?? []).length === 0) {
           // 初回起動: WSL の中から設定候補を探して埋めておく
           try {
             const d = await api.detectSetup();
             const merged = mergeDetected(s, d);
-            if (merged.repo_path) {
+            if (merged.env_file_paths.length > 0) {
               await api.saveSettings(merged);
               setSettings(merged);
               for (const n of d.notes) log(n);
-              log("設定を自動検出しました。設定タブで確認してください");
+              log("設定を自動検出しました。env編集タブで確認してください");
               return;
             }
           } catch {
@@ -147,6 +153,12 @@ export default function App() {
         <nav>
           <button className={tab === "env" ? "active" : ""} onClick={() => setTab("env")}>
             env編集
+          </button>
+          <button
+            className={tab === "password" ? "active" : ""}
+            onClick={() => setTab("password")}
+          >
+            パスワード
           </button>
           <button className={tab === "ssh" ? "active" : ""} onClick={() => setTab("ssh")}>
             SSH鍵
@@ -176,7 +188,10 @@ export default function App() {
       </header>
 
       <main>
-        {tab === "env" && <EnvTab settings={settings} log={log} />}
+        {tab === "env" && settings && (
+          <EnvTab settings={settings} setSettings={setSettings} log={log} />
+        )}
+        {tab === "password" && <VaultTab settings={settings} log={log} />}
         {tab === "ssh" && <SshTab settings={settings} log={log} />}
         {tab === "settings" && settings && (
           <SettingsTab
@@ -206,6 +221,9 @@ interface EnvFileSnapshot {
   shown: Set<string>;
   meta: string;
   prUrl: string;
+  prAvailable: boolean;
+  prReason: string;
+  repoRel: string;
 }
 
 function snapshotDirty(s: EnvFileSnapshot): boolean {
@@ -213,13 +231,16 @@ function snapshotDirty(s: EnvFileSnapshot): boolean {
   return [...s.original.keys()].some((n) => !s.vars.some((v) => v.name === n));
 }
 
-function EnvTab({ settings, log }: { settings: Settings | null; log: (m: string) => void }) {
-  const files =
-    settings?.env_files && settings.env_files.length > 0
-      ? settings.env_files
-      : settings?.env_file
-        ? [settings.env_file]
-        : [];
+function EnvTab({
+  settings,
+  setSettings,
+  log,
+}: {
+  settings: Settings;
+  setSettings: (s: Settings) => void;
+  log: (m: string) => void;
+}) {
+  const files = settings.env_file_paths ?? [];
   const [selected, setSelected] = useState<string>("");
   const [vars, setVars] = useState<EnvVar[]>([]);
   const [original, setOriginal] = useState<Map<string, string>>(new Map());
@@ -227,24 +248,43 @@ function EnvTab({ settings, log }: { settings: Settings | null; log: (m: string)
   const [meta, setMeta] = useState<string>("");
   const [busy, setBusy] = useState(false);
   const [prUrl, setPrUrl] = useState("");
+  const [prAvailable, setPrAvailable] = useState(false);
+  const [prReason, setPrReason] = useState("");
+  const [repoRel, setRepoRel] = useState("");
   const [deploy, setDeploy] = useState<DeployStatus | null>(null);
   const newNameRef = useRef<HTMLInputElement>(null);
+  const newPathRef = useRef<HTMLInputElement>(null);
   const cacheRef = useRef<Map<string, EnvFileSnapshot>>(new Map());
 
   useEffect(() => {
     if (files.length > 0 && !files.includes(selected)) {
       setSelected(files[0]);
     }
+    if (files.length === 0 && selected) {
+      setSelected("");
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [files.join("\n")]);
 
-  const takeSnapshot = (): EnvFileSnapshot => ({ vars, original, shown, meta, prUrl });
+  const takeSnapshot = (): EnvFileSnapshot => ({
+    vars,
+    original,
+    shown,
+    meta,
+    prUrl,
+    prAvailable,
+    prReason,
+    repoRel,
+  });
   const applySnapshot = (s: EnvFileSnapshot) => {
     setVars(s.vars);
     setOriginal(s.original);
     setShown(s.shown);
     setMeta(s.meta);
     setPrUrl(s.prUrl);
+    setPrAvailable(s.prAvailable);
+    setPrReason(s.prReason);
+    setRepoRel(s.repoRel);
   };
 
   const loadFile = async (file: string) => {
@@ -255,12 +295,17 @@ function EnvTab({ settings, log }: { settings: Settings | null; log: (m: string)
         vars: r.vars,
         original: new Map(r.vars.map((v) => [v.name, v.value])),
         shown: new Set(),
-        meta: `ブランチ: ${r.branch} / リモート: ${r.remote || "(なし)"}${r.dirty ? " / 未コミットの変更あり" : ""}`,
+        meta: r.repo_path
+          ? `リポジトリ: ${r.repo_path} / ${r.repo_rel} / ブランチ: ${r.branch} / リモート: ${r.remote || "(なし)"}${r.dirty ? " / 未コミットの変更あり" : ""}`
+          : "gitリポジトリの外のファイルです（編集と保存のみできます）",
         prUrl: cacheRef.current.get(file)?.prUrl ?? "",
+        prAvailable: r.pr_available,
+        prReason: r.pr_reason,
+        repoRel: r.repo_rel,
       };
       cacheRef.current.set(file, snap);
       applySnapshot(snap);
-      log(`${file} を読み込みました（${r.vars.length}変数）`);
+      log(`${fileLabel(file)} を読み込みました（${r.vars.length}変数）`);
     } catch (e) {
       log(`読み込み失敗: ${e}`);
     } finally {
@@ -272,6 +317,7 @@ function EnvTab({ settings, log }: { settings: Settings | null; log: (m: string)
     if (file === selected) return;
     if (selected) cacheRef.current.set(selected, takeSnapshot());
     setSelected(file);
+    setDeploy(null);
     const cached = cacheRef.current.get(file);
     if (cached) {
       applySnapshot(cached);
@@ -281,7 +327,91 @@ function EnvTab({ settings, log }: { settings: Settings | null; log: (m: string)
       setShown(new Set());
       setMeta("");
       setPrUrl("");
+      setPrAvailable(false);
+      setPrReason("");
+      setRepoRel("");
       loadFile(file);
+    }
+  };
+
+  const persistFiles = async (nextFiles: string[]) => {
+    const next: Settings = { ...settings, env_file_paths: nextFiles };
+    await api.saveSettings(next);
+    setSettings(next);
+  };
+
+  const addFile = async (path: string) => {
+    const p = path.trim();
+    if (!p) return;
+    if (files.includes(p)) {
+      log("そのファイルは既に登録されています");
+      selectFile(p);
+      return;
+    }
+    try {
+      await persistFiles([...files, p]);
+      log(`envファイルを追加しました: ${p}`);
+      setSelected(p);
+      loadFile(p);
+    } catch (e) {
+      log(`envファイルの追加に失敗: ${e}`);
+    }
+  };
+
+  const pickFile = async () => {
+    const p = await openDialog({
+      directory: false,
+      multiple: false,
+      filters: [{ name: "暗号化env", extensions: ["env"] }],
+    });
+    if (typeof p === "string") await addFile(p);
+  };
+
+  const scanDir = async () => {
+    const dir = await openDialog({ directory: true, multiple: false });
+    if (typeof dir !== "string") return;
+    try {
+      const found = await api.envScanDir(dir);
+      const merged = [...files];
+      for (const f of found) {
+        if (!merged.includes(f)) merged.push(f);
+      }
+      if (merged.length === files.length) {
+        log("そのフォルダに *.sops.env が見つかりませんでした");
+        return;
+      }
+      await persistFiles(merged);
+      log(`暗号化envファイルを${merged.length - files.length}件追加しました`);
+    } catch (e) {
+      log(`envファイルの検索に失敗: ${e}`);
+    }
+  };
+
+  const removeFile = async (file: string) => {
+    try {
+      await persistFiles(files.filter((f) => f !== file));
+      cacheRef.current.delete(file);
+      log(`登録を解除しました: ${file}（ファイル自体は消えません）`);
+      if (selected === file) {
+        setVars([]);
+        setOriginal(new Map());
+        setMeta("");
+        setPrUrl("");
+      }
+    } catch (e) {
+      log(`登録解除に失敗: ${e}`);
+    }
+  };
+
+  const detect = async () => {
+    try {
+      const d = await api.detectSetup();
+      const merged = mergeDetected(settings, d);
+      await api.saveSettings(merged);
+      setSettings(merged);
+      for (const n of d.notes) log(n);
+    } catch (e) {
+      log(`自動検出に失敗: ${e}`);
     }
   };
 
@@ -301,7 +431,9 @@ function EnvTab({ settings, log }: { settings: Settings | null; log: (m: string)
     setBusy(true);
     try {
       const changed = await api.envSave(selected, vars);
-      log(`${selected} を再暗号化して保存しました（変更: ${changed.join(", ") || "なし"}）`);
+      log(
+        `${fileLabel(selected)} を再暗号化して保存しました（変更: ${changed.join(", ") || "なし"}）`,
+      );
       await loadFile(selected);
     } catch (e) {
       log(`保存失敗: ${e}`);
@@ -313,10 +445,11 @@ function EnvTab({ settings, log }: { settings: Settings | null; log: (m: string)
   const createPr = async () => {
     setBusy(true);
     try {
+      const label = repoRel || fileLabel(selected);
       const url = await api.envCreatePr(
         selected,
-        `chore(secrets): ${selected}を更新（kagiya）`,
-        `kagiya（鍵屋）から暗号化env（${selected}）を更新しました。変更した変数名はPRの差分で確認できます（値は暗号化されています）。`,
+        `chore(secrets): ${label}を更新（kagiya）`,
+        `kagiya（鍵屋）から暗号化env（${label}）を更新しました。変更した変数名はPRの差分で確認できます（値は暗号化されています）。`,
       );
       setPrUrl(url);
       log(`PRを作成しました: ${url}`);
@@ -329,20 +462,13 @@ function EnvTab({ settings, log }: { settings: Settings | null; log: (m: string)
 
   const checkDeploy = async () => {
     try {
-      const d = await api.deployStatus();
+      const d = await api.deployStatus(selected);
       setDeploy(d);
       log(`デプロイ状態: ${d.state} ${d.conclusion}`);
     } catch (e) {
       log(`デプロイ確認失敗: ${e}`);
     }
   };
-
-  if (!settings?.repo_path) {
-    return <p className="hint">設定タブでリポジトリの場所とage鍵を指定してください。</p>;
-  }
-  if (files.length === 0) {
-    return <p className="hint">設定タブで暗号化envファイルを登録してください。</p>;
-  }
 
   const dirtyFiles = new Set<string>();
   for (const f of files) {
@@ -352,125 +478,393 @@ function EnvTab({ settings, log }: { settings: Settings | null; log: (m: string)
 
   return (
     <section>
-      <div className="row">
-        <label className="file-select">
-          envファイル
-          <select value={selected} onChange={(e) => selectFile(e.target.value)} disabled={busy}>
-            {files.map((f) => (
-              <option key={f} value={f}>
+      <h2>暗号化envファイル</h2>
+      {files.length === 0 && (
+        <p className="hint">
+          まだ登録がありません。ファイルを選ぶか、パスを入れて追加してください。
+          WSLの中にある場合は「WSLから自動検出」でも見つけられます。
+        </p>
+      )}
+      <div className="file-list">
+        {files.map((f) => (
+          <div key={f} className={`file-item${f === selected ? " selected" : ""}`}>
+            <button className="file-main" onClick={() => selectFile(f)} disabled={busy}>
+              <span className="file-label">
                 {dirtyFiles.has(f) ? "● " : ""}
-                {f}
-              </option>
-            ))}
-          </select>
-        </label>
-        <span className="hint">登録や追加は設定タブから（複数登録できます）</span>
+                {fileLabel(f)}
+              </span>
+              <span className="file-path">{f}</span>
+            </button>
+            <button onClick={() => removeFile(f)} disabled={busy}>
+              登録解除
+            </button>
+          </div>
+        ))}
       </div>
       <div className="row">
-        <button onClick={load} disabled={busy}>
-          envを読み込む
+        <button onClick={pickFile} disabled={busy}>
+          ファイルを選んで追加
         </button>
-        <button onClick={save} disabled={busy || !dirty}>
-          保存（再暗号化）
+        <button onClick={scanDir} disabled={busy}>
+          フォルダから探して追加
         </button>
-        <button onClick={createPr} disabled={busy}>
-          PRを作成
+        <button onClick={detect} disabled={busy}>
+          WSLから自動検出
         </button>
-        <button onClick={checkDeploy} disabled={busy}>
-          デプロイ確認
-        </button>
-        {dirty && (
-          <span className="dirty">
-            変更: {[...changedNames, ...deletedNames.map((n) => `${n}(削除)`)].join(", ")}
-          </span>
-        )}
       </div>
-      {meta && <p className="meta">{meta}</p>}
-      {prUrl && (
-        <p className="meta">
-          PR:{" "}
-          <a href="#" onClick={(e) => { e.preventDefault(); openUrl(prUrl); }}>
-            {prUrl}
-          </a>
-        </p>
-      )}
-      {deploy && (
-        <p className="meta">
-          最新デプロイ: {deploy.state} / {deploy.conclusion}（{deploy.created_at}）
-        </p>
-      )}
-
-      <table className="vars">
-        <thead>
-          <tr>
-            <th>変数名</th>
-            <th>値</th>
-            <th></th>
-          </tr>
-        </thead>
-        <tbody>
-          {vars.map((v, i) => {
-            const isChanged = original.get(v.name) !== v.value;
-            const isShown = shown.has(v.name);
-            return (
-              <tr key={v.name} className={isChanged ? "changed" : ""}>
-                <td className="name">{v.name}</td>
-                <td>
-                  <input
-                    type={isShown ? "text" : "password"}
-                    value={v.value}
-                    onChange={(e) => {
-                      const next = [...vars];
-                      next[i] = { ...v, value: e.target.value };
-                      setVars(next);
-                    }}
-                  />
-                </td>
-                <td className="actions">
-                  <button
-                    onClick={() => {
-                      const next = new Set(shown);
-                      if (isShown) next.delete(v.name);
-                      else next.add(v.name);
-                      setShown(next);
-                    }}
-                  >
-                    {isShown ? "隠す" : "表示"}
-                  </button>
-                  <button onClick={() => setVars(vars.filter((x) => x.name !== v.name))}>
-                    削除
-                  </button>
-                </td>
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
-
       <div className="row">
-        <input ref={newNameRef} placeholder="新しい変数名（例: NEW_API_KEY）" />
+        <input
+          ref={newPathRef}
+          placeholder="パスを直接入力（例: \\\\wsl.localhost\\Ubuntu\\home\\you\\projects\\my-app\\secrets\\app.sops.env）"
+          style={{ flex: 1 }}
+        />
         <button
           onClick={() => {
-            const name = newNameRef.current?.value.trim() ?? "";
-            if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
-              log("変数名の形式が正しくありません");
-              return;
-            }
-            if (vars.some((v) => v.name === name)) {
-              log("その変数名は既にあります");
-              return;
-            }
-            setVars([...vars, { name, value: "" }]);
-            if (newNameRef.current) newNameRef.current.value = "";
+            const p = newPathRef.current?.value ?? "";
+            if (newPathRef.current) newPathRef.current.value = "";
+            addFile(p);
           }}
+          disabled={busy}
         >
-          変数を追加
+          パスを追加
         </button>
       </div>
+
+      {selected && (
+        <>
+          <div className="row">
+            <button onClick={load} disabled={busy}>
+              envを読み込む
+            </button>
+            <button onClick={save} disabled={busy || !dirty}>
+              保存（再暗号化）
+            </button>
+            <button
+              onClick={createPr}
+              disabled={busy || !prAvailable}
+              title={prAvailable ? "" : prReason}
+            >
+              PRを作成
+            </button>
+            <button onClick={checkDeploy} disabled={busy || !prAvailable}>
+              デプロイ確認
+            </button>
+            {dirty && (
+              <span className="dirty">
+                変更: {[...changedNames, ...deletedNames.map((n) => `${n}(削除)`)].join(", ")}
+              </span>
+            )}
+            {!prAvailable && prReason && <span className="hint">{prReason}</span>}
+          </div>
+          {meta && <p className="meta">{meta}</p>}
+          {prUrl && (
+            <p className="meta">
+              PR:{" "}
+              <a
+                href="#"
+                onClick={(e) => {
+                  e.preventDefault();
+                  openUrl(prUrl);
+                }}
+              >
+                {prUrl}
+              </a>
+            </p>
+          )}
+          {deploy && (
+            <p className="meta">
+              最新デプロイ: {deploy.state} / {deploy.conclusion}（{deploy.created_at}）
+            </p>
+          )}
+
+          <table className="vars">
+            <thead>
+              <tr>
+                <th>変数名</th>
+                <th>値</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              {vars.map((v, i) => {
+                const isChanged = original.get(v.name) !== v.value;
+                const isShown = shown.has(v.name);
+                return (
+                  <tr key={v.name} className={isChanged ? "changed" : ""}>
+                    <td className="name">{v.name}</td>
+                    <td>
+                      <input
+                        type={isShown ? "text" : "password"}
+                        value={v.value}
+                        onChange={(e) => {
+                          const next = [...vars];
+                          next[i] = { ...v, value: e.target.value };
+                          setVars(next);
+                        }}
+                      />
+                    </td>
+                    <td className="actions">
+                      <button
+                        onClick={() => {
+                          const next = new Set(shown);
+                          if (isShown) next.delete(v.name);
+                          else next.add(v.name);
+                          setShown(next);
+                        }}
+                      >
+                        {isShown ? "隠す" : "表示"}
+                      </button>
+                      <button onClick={() => setVars(vars.filter((x) => x.name !== v.name))}>
+                        削除
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+
+          <div className="row">
+            <input ref={newNameRef} placeholder="新しい変数名（例: NEW_API_KEY）" />
+            <button
+              onClick={() => {
+                const name = newNameRef.current?.value.trim() ?? "";
+                if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+                  log("変数名の形式が正しくありません");
+                  return;
+                }
+                if (vars.some((v) => v.name === name)) {
+                  log("その変数名は既にあります");
+                  return;
+                }
+                setVars([...vars, { name, value: "" }]);
+                if (newNameRef.current) newNameRef.current.value = "";
+              }}
+            >
+              変数を追加
+            </button>
+          </div>
+        </>
+      )}
     </section>
   );
 }
 
+function generatePassword(): string {
+  const chars =
+    "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!@#$%^&*()-_=+";
+  const buf = new Uint32Array(20);
+  crypto.getRandomValues(buf);
+  return [...buf].map((n) => chars[n % chars.length]).join("");
+}
+
+function VaultTab({
+  settings,
+  log,
+}: {
+  settings: Settings | null;
+  log: (m: string) => void;
+}) {
+  const [status, setStatus] = useState<VaultStatus | null>(null);
+  const [masterPassword, setMasterPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [name, setName] = useState("");
+  const [url, setUrl] = useState("");
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
+  const [notes, setNotes] = useState("");
+  const [duplicates, setDuplicates] = useState<VaultDuplicate[] | null>(null);
+
+  const refresh = useCallback(async () => {
+    try {
+      setStatus(await api.vaultStatus());
+    } catch (e) {
+      log(`vault状態の取得失敗: ${e}`);
+    }
+  }, [log]);
+
+  useEffect(() => {
+    refresh();
+  }, [refresh]);
+
+  const connect = async () => {
+    setBusy(true);
+    try {
+      const msg = await api.vaultConnect(masterPassword);
+      setMasterPassword("");
+      log(msg);
+      await refresh();
+    } catch (e) {
+      log(`vault接続失敗: ${e}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const lock = async () => {
+    try {
+      await api.vaultLock();
+      log("vaultをロックしました");
+      await refresh();
+    } catch (e) {
+      log(`ロック失敗: ${e}`);
+    }
+  };
+
+  const register = async (force: boolean) => {
+    setBusy(true);
+    try {
+      if (!force) {
+        const dups = await api.vaultFindDuplicates(name, url);
+        if (dups.length > 0) {
+          setDuplicates(dups);
+          log("同名または同サイトの項目が既にあります。内容を確認してください");
+          return;
+        }
+      }
+      const msg = await api.vaultCreateLogin({ name, url, username, password, notes });
+      log(`${msg}。ブラウザ拡張で自動入力できます`);
+      setDuplicates(null);
+      setName("");
+      setUrl("");
+      setUsername("");
+      setPassword("");
+      setNotes("");
+    } catch (e) {
+      log(`vault登録失敗: ${e}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (!settings?.vault_url) {
+    return (
+      <p className="hint">
+        設定タブでvaultのURLと個人APIキーを登録してください。登録したログイン項目は、
+        Bitwardenブラウザ拡張（サーバーURLをvaultに向ける）で自動入力できます。
+      </p>
+    );
+  }
+
+  return (
+    <section className="settings">
+      <h2>vaultへの接続</h2>
+      <p className="hint">
+        サーバー: {settings.vault_url}
+        {status?.user_email ? ` / ${status.user_email}` : ""}
+        {status?.has_api_key ? " / 個人APIキー保存済み" : " / 個人APIキー未保存（設定タブ）"}
+        {status?.unlocked ? " / unlock済み" : " / ロック中"}
+      </p>
+      {!status?.unlocked ? (
+        <span className="row">
+          <input
+            type="password"
+            value={masterPassword}
+            onChange={(e) => setMasterPassword(e.target.value)}
+            placeholder="マスターパスワード（保存されません）"
+            style={{ flex: 1 }}
+          />
+          <button className="primary" onClick={connect} disabled={busy || !masterPassword}>
+            接続テスト（ログイン・unlock・sync）
+          </button>
+        </span>
+      ) : (
+        <div className="row">
+          <span className="hint">接続済みです。ログイン項目を登録できます。</span>
+          <button onClick={lock} disabled={busy}>
+            ロックする
+          </button>
+        </div>
+      )}
+
+      <h2>ログイン項目を登録</h2>
+      <label>
+        名前
+        <input
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          placeholder="例: Exampleサイト"
+        />
+      </label>
+      <label>
+        URL
+        <input
+          value={url}
+          onChange={(e) => setUrl(e.target.value)}
+          placeholder="例: https://example.com/login"
+        />
+      </label>
+      <label>
+        ユーザー名
+        <input
+          value={username}
+          onChange={(e) => setUsername(e.target.value)}
+          placeholder="例: you@example.com"
+        />
+      </label>
+      <label>
+        パスワード
+        <span className="row">
+          <input
+            type={showPassword ? "text" : "password"}
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            style={{ flex: 1 }}
+          />
+          <button onClick={() => setShowPassword(!showPassword)}>
+            {showPassword ? "隠す" : "表示"}
+          </button>
+          <button
+            onClick={() => {
+              setPassword(generatePassword());
+              setShowPassword(true);
+            }}
+          >
+            生成
+          </button>
+        </span>
+      </label>
+      <label>
+        メモ
+        <input value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="任意" />
+      </label>
+
+      {duplicates && duplicates.length > 0 && (
+        <div className="server-block">
+          <p className="dirty">同名または同サイトの項目が既にあります:</p>
+          {duplicates.map((d, i) => (
+            <p key={i} className="meta">
+              {d.name}
+              {d.uris.length > 0 ? `（${d.uris.join(", ")}）` : ""}
+            </p>
+          ))}
+          <div className="row">
+            <button onClick={() => register(true)} disabled={busy}>
+              それでも登録する
+            </button>
+            <button onClick={() => setDuplicates(null)} disabled={busy}>
+              やめる
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="row">
+        <button
+          className="primary"
+          onClick={() => register(false)}
+          disabled={busy || !status?.unlocked || !name || !username || !password}
+        >
+          vaultへ登録
+        </button>
+        {!status?.unlocked && (
+          <span className="hint">先に接続テストでunlockしてください</span>
+        )}
+      </div>
+    </section>
+  );
+}
 function SshTab({ settings, log }: { settings: Settings | null; log: (m: string) => void }) {
   const [localKeys, setLocalKeys] = useState<SshKeyInfo[]>([]);
   const [ghKeys, setGhKeys] = useState<GithubKey[]>([]);
@@ -706,9 +1100,16 @@ function SettingsTab({
   const [draft, setDraft] = useState<Settings>(settings);
   const [token, setToken] = useState("");
   const [hasToken, setHasToken] = useState(false);
+  const [vaultClientId, setVaultClientId] = useState("");
+  const [vaultClientSecret, setVaultClientSecret] = useState("");
+  const [hasVaultApiKey, setHasVaultApiKey] = useState(false);
 
   useEffect(() => {
     api.hasGithubToken().then(setHasToken).catch(() => setHasToken(false));
+    api
+      .vaultStatus()
+      .then((s) => setHasVaultApiKey(s.has_api_key))
+      .catch(() => setHasVaultApiKey(false));
   }, []);
 
   const pickDir = async (apply: (p: string) => void) => {
@@ -722,54 +1123,12 @@ function SettingsTab({
 
   const save = async () => {
     try {
-      const envFiles = draft.env_files.map((f) => f.trim()).filter(Boolean);
-      const next: Settings = {
-        ...draft,
-        env_files: envFiles,
-        env_file: envFiles[0] ?? draft.env_file,
-      };
-      await api.saveSettings(next);
-      setSettings(next);
-      setDraft(next);
+      await api.saveSettings(draft);
+      setSettings(draft);
       log("設定を保存しました");
     } catch (e) {
       log(`設定保存失敗: ${e}`);
     }
-  };
-
-  const scanEnvFiles = async () => {
-    try {
-      const found = await api.envListFiles();
-      const merged = [...draft.env_files];
-      for (const f of found) {
-        if (!merged.includes(f)) merged.push(f);
-      }
-      setDraft({ ...draft, env_files: merged });
-      log(
-        found.length > 0
-          ? `リポジトリから暗号化envファイルを${found.length}件見つけました。「設定を保存」で確定します`
-          : "リポジトリ内に *.sops.env が見つかりませんでした",
-      );
-    } catch (e) {
-      log(`envファイルの検索に失敗: ${e}`);
-    }
-  };
-
-  const pickEnvFile = async () => {
-    const p = await openDialog({ directory: false, multiple: false });
-    if (typeof p !== "string") return;
-    const norm = (x: string) => x.replace(/\\/g, "/").replace(/\/+$/, "");
-    const repo = norm(draft.repo_path);
-    const picked = norm(p);
-    if (!repo || !picked.toLowerCase().startsWith(repo.toLowerCase() + "/")) {
-      log("リポジトリの中のファイルを選んでください（相対パスで登録します）");
-      return;
-    }
-    const rel = picked.slice(repo.length + 1);
-    if (!draft.env_files.includes(rel)) {
-      setDraft({ ...draft, env_files: [...draft.env_files, rel] });
-    }
-    log(`envファイルを追加しました: ${rel}（「設定を保存」で確定します）`);
   };
 
   const detect = async () => {
@@ -794,6 +1153,18 @@ function SettingsTab({
     }
   };
 
+  const saveVaultApiKey = async () => {
+    try {
+      await api.vaultSetApiKey(vaultClientId, vaultClientSecret);
+      setVaultClientId("");
+      setVaultClientSecret("");
+      setHasVaultApiKey(true);
+      log("vaultの個人APIキーをOSの資格情報ストアへ保存しました");
+    } catch (e) {
+      log(`個人APIキー保存失敗: ${e}`);
+    }
+  };
+
   const updateServer = (i: number, patch: Partial<ServerConfig>) => {
     const servers = [...draft.servers];
     servers[i] = { ...servers[i], ...patch };
@@ -805,53 +1176,13 @@ function SettingsTab({
       <div className="row">
         <button onClick={detect}>WSLから自動検出</button>
         <span className="hint">
-          WSL内のage鍵・リポジトリ・ssh configを探して入力欄へ入れます
+          WSL内のage鍵・暗号化envファイル・ssh configを探して入力欄へ入れます
         </span>
       </div>
-      <label>
-        リポジトリの場所
-        <span className="row">
-          <input
-            value={draft.repo_path}
-            onChange={(e) => setDraft({ ...draft, repo_path: e.target.value })}
-            placeholder="\\wsl.localhost\Ubuntu\home\you\your-repo"
-          />
-          <button onClick={() => pickDir((p) => setDraft({ ...draft, repo_path: p }))}>
-            選択
-          </button>
-        </span>
-      </label>
-      <h2>暗号化envファイル（複数登録できます）</h2>
       <p className="hint">
-        リポジトリからの相対パスで登録します。env編集タブで切り替えて使えます。
+        暗号化envファイルの登録・追加・解除は「env編集」タブで行います（
+        {(draft.env_file_paths ?? []).length}件登録中）。
       </p>
-      {draft.env_files.map((f, i) => (
-        <span key={i} className="row">
-          <input
-            value={f}
-            placeholder="secrets/app.sops.env"
-            onChange={(e) => {
-              const env_files = [...draft.env_files];
-              env_files[i] = e.target.value;
-              setDraft({ ...draft, env_files });
-            }}
-          />
-          <button
-            onClick={() =>
-              setDraft({ ...draft, env_files: draft.env_files.filter((_, j) => j !== i) })
-            }
-          >
-            削除
-          </button>
-        </span>
-      ))}
-      <div className="row">
-        <button onClick={() => setDraft({ ...draft, env_files: [...draft.env_files, ""] })}>
-          ファイルパスを追加
-        </button>
-        <button onClick={pickEnvFile}>ファイルを選択して追加</button>
-        <button onClick={scanEnvFiles}>リポジトリから探す</button>
-      </div>
       <label>
         age鍵ファイル（keys.txt）
         <span className="row">
@@ -906,6 +1237,48 @@ function SettingsTab({
           トークンを保存
         </button>
       </span>
+
+      <h2>vault（パスワード保管庫）</h2>
+      <p className="hint">
+        Vaultwarden / Bitwarden互換サーバーへ、ログイン項目を登録するために使います。
+        個人APIキーはvaultのWeb画面「アカウント設定 → セキュリティ → キー →
+        個人APIキー」から確認できます（client_idは「user.」で始まります）。
+        {hasVaultApiKey ? "（保存済み）" : "（未保存）"}
+      </p>
+      <label>
+        vaultのURL
+        <input
+          value={draft.vault_url}
+          onChange={(e) => setDraft({ ...draft, vault_url: e.target.value })}
+          placeholder="例: https://vault.example.com"
+        />
+      </label>
+      <label>
+        個人APIキー client_id
+        <input
+          value={vaultClientId}
+          onChange={(e) => setVaultClientId(e.target.value)}
+          placeholder="user.xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+        />
+      </label>
+      <label>
+        個人APIキー client_secret
+        <span className="row">
+          <input
+            type="password"
+            value={vaultClientSecret}
+            onChange={(e) => setVaultClientSecret(e.target.value)}
+            placeholder="OSの資格情報ストアへ保存します"
+            style={{ flex: 1 }}
+          />
+          <button
+            onClick={saveVaultApiKey}
+            disabled={!vaultClientId || !vaultClientSecret}
+          >
+            個人APIキーを保存
+          </button>
+        </span>
+      </label>
 
       <h2>サーバー</h2>
       {draft.servers.map((s, i) => (
