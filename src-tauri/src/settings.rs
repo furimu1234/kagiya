@@ -165,6 +165,41 @@ fn parse_ssh_config_aliases(text: &str) -> Vec<String> {
     aliases
 }
 
+/// ホーム配下を浅く走査し、.sops.yaml と *.sops.env を持つリポジトリを探す
+fn find_sops_repo(home_unc: &str) -> Option<(String, Vec<String>)> {
+    let skip = ["node_modules", "target", "dist"];
+    let mut queue: Vec<(PathBuf, usize)> = vec![(PathBuf::from(home_unc), 0)];
+    let mut visited = 0usize;
+    while let Some((dir, depth)) = queue.pop() {
+        visited += 1;
+        if visited > 2000 {
+            break;
+        }
+        if depth > 0 && dir.join(".sops.yaml").exists() {
+            let env_files = crate::env::scan_env_files(&dir.to_string_lossy());
+            if !env_files.is_empty() {
+                return Some((dir.to_string_lossy().to_string(), env_files));
+            }
+        }
+        if depth >= 3 {
+            continue;
+        }
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') || skip.contains(&name.as_str()) {
+                    continue;
+                }
+                let path = entry.path();
+                if path.is_dir() {
+                    queue.push((path, depth + 1));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// WSL の中から age 鍵・リポジトリ・SSH 設定を探して、初回設定の候補を返す
 #[tauri::command]
 pub fn detect_setup() -> DetectedSetup {
@@ -176,15 +211,6 @@ pub fn detect_setup() -> DetectedSetup {
         servers: Vec::new(),
         notes: Vec::new(),
     };
-
-    let repo_candidates = [
-        "your-repo",
-        "projects/your-repo",
-        "projects/your-repo",
-        "projects/your-repo",
-        "dev/your-repo",
-        "src/your-repo",
-    ];
 
     for distro in wsl::list_distros() {
         let Some(home) = wsl::wsl_home(&distro) else {
@@ -202,27 +228,19 @@ pub fn detect_setup() -> DetectedSetup {
         }
 
         if found.repo_path.is_none() {
-            for cand in repo_candidates {
-                let repo_unc = wsl::unc_for(&distro, &format!("{home}/{cand}"));
-                let env_ok = Path::new(&repo_unc)
-                    .join("secrets")
-                    .join("app.sops.env")
-                    .exists();
-                let sops_ok = Path::new(&repo_unc).join(".sops.yaml").exists();
-                if env_ok && sops_ok {
+            let home_unc = wsl::unc_for(&distro, &home);
+            if let Some((repo_unc, env_files)) = find_sops_repo(&home_unc) {
+                found
+                    .notes
+                    .push(format!("WSL（{distro}）のリポジトリを見つけました"));
+                if !env_files.is_empty() {
                     found.notes.push(format!(
-                        "WSL（{distro}）のリポジトリを見つけました: ~/{cand}"
+                        "暗号化envファイルを{}件見つけました",
+                        env_files.len()
                     ));
-                    found.env_files = crate::env::scan_env_files(&repo_unc);
-                    if !found.env_files.is_empty() {
-                        found.notes.push(format!(
-                            "暗号化envファイルを{}件見つけました",
-                            found.env_files.len()
-                        ));
-                    }
-                    found.repo_path = Some(repo_unc);
-                    break;
                 }
+                found.env_files = env_files;
+                found.repo_path = Some(repo_unc);
             }
         }
 
