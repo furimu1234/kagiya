@@ -1,7 +1,7 @@
 [package]
 name = "kagiya"
-version = "0.2.1"
-description = "鍵屋 — sops暗号化envの編集とSSH鍵管理のためのローカルGUI"
+version = "0.3.0"
+description = "鍵屋 — sops暗号化envの編集、SSH鍵管理、vaultへのログイン項目登録のためのローカルGUI"
 authors = ["furimu1234"]
 edition = "2021"
 

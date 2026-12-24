@@ -3,6 +3,7 @@ mod git;
 mod github;
 mod settings;
 mod ssh;
+mod vault;
 mod wsl;
 
 pub fn run() {
@@ -18,7 +19,7 @@ pub fn run() {
             settings::set_github_token,
             settings::has_github_token,
             settings::detect_setup,
-            env::env_list_files,
+            env::env_scan_dir,
             env::env_load,
             env::env_save,
             env::env_create_pr,
@@ -31,6 +32,12 @@ pub fn run() {
             ssh::server_list_keys,
             ssh::server_distribute,
             ssh::server_remove,
+            vault::vault_status,
+            vault::vault_set_api_key,
+            vault::vault_connect,
+            vault::vault_lock,
+            vault::vault_find_duplicates,
+            vault::vault_create_login,
         ])
         .run(tauri::generate_context!())
         .expect("error while running kagiya");

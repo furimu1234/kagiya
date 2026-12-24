@@ -25,6 +25,18 @@ jobs:
           Copy-Item $exe.FullName "src-tauri/binaries/sops-x86_64-pc-windows-msvc.exe"
           & "src-tauri/binaries/sops-x86_64-pc-windows-msvc.exe" --version
 
+      - name: Bitwarden CLI (bw) sidecar を取得
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BW_CLI_VERSION: "2026.11.2"
+        run: |
+          gh release download "cli-v$env:BW_CLI_VERSION" --repo bitwarden/clients --pattern "bw-oss-windows-$env:BW_CLI_VERSION.zip" --dir "$env:RUNNER_TEMP\bwdl"
+          Expand-Archive "$env:RUNNER_TEMP\bwdl\bw-oss-windows-$env:BW_CLI_VERSION.zip" -DestinationPath "$env:RUNNER_TEMP\bwex" -Force
+          $exe = Get-ChildItem "$env:RUNNER_TEMP\bwex" -Filter "bw.exe" -Recurse | Select-Object -First 1
+          Copy-Item $exe.FullName "src-tauri/binaries/bw-x86_64-pc-windows-msvc.exe"
+          & "src-tauri/binaries/bw-x86_64-pc-windows-msvc.exe" --version
+
       - uses: actions/setup-node@v4
         with:
           node-version: 24

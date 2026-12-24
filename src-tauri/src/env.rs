@@ -17,6 +17,14 @@ pub struct EnvLoadResult {
     pub branch: String,
     pub dirty: bool,
     pub remote: String,
+    /// envファイルが属するgitリポジトリ（見つからなければ空）
+    pub repo_path: String,
+    /// リポジトリからの相対パス（見つからなければ空）
+    pub repo_rel: String,
+    /// PRを作成できるか（リポジトリが見つかり、originがある場合）
+    pub pr_available: bool,
+    /// PRを作成できない理由（作成できる場合は空）
+    pub pr_reason: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -27,29 +35,52 @@ pub struct DeployStatus {
     pub created_at: String,
 }
 
-fn env_file_path(s: &settings::Settings, file: &str) -> PathBuf {
-    Path::new(&s.repo_path).join(file)
+/// sopsの実行文脈: 作業フォルダと、そこからの相対パス。
+/// リポジトリ内ならリポジトリ直下を作業フォルダにして相対パスで渡す
+/// （.sops.yaml の path_regex 判定を従来どおりに保つため）。
+struct SopsContext {
+    cwd: String,
+    rel: String,
+    repo: Option<(String, String)>,
 }
 
-/// 操作対象のenvファイル（リポジトリ相対パス）を検証して正規化する
-fn resolve_env_file(file: &str) -> Result<String, String> {
-    let f = file.trim().replace('\\', "/");
-    if f.is_empty() {
+fn sops_context(file: &str) -> Result<SopsContext, String> {
+    let file = file.trim();
+    if file.is_empty() {
         return Err("envファイルが指定されていません".to_string());
     }
-    if f.starts_with('/') || f.contains(':') {
-        return Err("envファイルはリポジトリからの相対パスで指定してください".to_string());
+    if !Path::new(file).exists() {
+        return Err(format!("envファイルが見つかりません: {file}"));
     }
-    if f.split('/').any(|c| c == ".." || c.is_empty()) {
-        return Err("envファイルのパスが不正です".to_string());
+    if let Some((repo, rel)) = git::repo_for_file(file) {
+        return Ok(SopsContext {
+            cwd: repo.clone(),
+            rel: rel.clone(),
+            repo: Some((repo, rel)),
+        });
     }
-    Ok(f)
+    let parent = Path::new(file)
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let name = Path::new(file)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if parent.is_empty() || name.is_empty() {
+        return Err("envファイルは絶対パスで指定してください".to_string());
+    }
+    Ok(SopsContext {
+        cwd: parent,
+        rel: name,
+        repo: None,
+    })
 }
 
-/// リポジトリ内から暗号化envファイル（*.sops.env）の候補を探す
-pub fn scan_env_files(repo: &str) -> Vec<String> {
+/// フォルダ内から暗号化envファイル（*.sops.env）の候補を探す（相対パスで返す）
+pub fn scan_env_files(dir: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
-    let root = Path::new(repo);
+    let root = Path::new(dir);
     let skip = [".git", "node_modules", "target", ".next", "dist"];
     let is_env = |name: &str| name.ends_with(".sops.env");
     if let Ok(entries) = std::fs::read_dir(root) {
@@ -78,18 +109,10 @@ pub fn scan_env_files(repo: &str) -> Vec<String> {
     found
 }
 
-#[tauri::command]
-pub fn env_list_files(app: tauri::AppHandle) -> Result<Vec<String>, String> {
-    let s = settings::load(&app)?;
-    if s.repo_path.is_empty() {
-        return Err("リポジトリの場所が未設定です".to_string());
-    }
-    Ok(scan_env_files(&s.repo_path))
-}
-
 async fn run_sops(
     app: &tauri::AppHandle,
     s: &settings::Settings,
+    ctx: &SopsContext,
     args: &[&str],
 ) -> Result<String, String> {
     let cmd = app
@@ -97,7 +120,7 @@ async fn run_sops(
         .sidecar("sops")
         .map_err(|e| format!("sopsを起動できません: {e}"))?
         .env("SOPS_AGE_KEY_FILE", &s.age_key_path)
-        .current_dir(&s.repo_path)
+        .current_dir(&ctx.cwd)
         .args(args);
     let out = cmd
         .output()
@@ -163,18 +186,19 @@ fn unquote(v: &str) -> String {
 async fn decrypt(
     app: &tauri::AppHandle,
     s: &settings::Settings,
-    file: &str,
+    ctx: &SopsContext,
 ) -> Result<Vec<EnvVar>, String> {
     let text = run_sops(
         app,
         s,
+        ctx,
         &[
             "decrypt",
             "--input-type",
             "dotenv",
             "--output-type",
             "dotenv",
-            file,
+            &ctx.rel,
         ],
     )
     .await?;
@@ -184,25 +208,56 @@ async fn decrypt(
 #[tauri::command]
 pub async fn env_load(app: tauri::AppHandle, file: String) -> Result<EnvLoadResult, String> {
     let s = settings::load(&app)?;
-    if s.repo_path.is_empty() {
-        return Err("リポジトリの場所が未設定です".to_string());
-    }
-    let file = resolve_env_file(&file)?;
-    let vars = decrypt(&app, &s, &file).await?;
-    let branch = git::run_git(&s.repo_path, &["branch", "--show-current"])
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    let status = git::run_git(&s.repo_path, &["status", "--porcelain"]).unwrap_or_default();
-    let remote = git::run_git(&s.repo_path, &["remote", "get-url", "origin"])
-        .unwrap_or_default()
-        .trim()
-        .to_string();
+    let ctx = sops_context(&file)?;
+    let vars = decrypt(&app, &s, &ctx).await?;
+    let (branch, dirty, remote, repo_path, repo_rel, pr_available, pr_reason) =
+        if let Some((repo, rel)) = &ctx.repo {
+            let branch = git::run_git(repo, &["branch", "--show-current"])
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let status = git::run_git(repo, &["status", "--porcelain"]).unwrap_or_default();
+            let remote = git::run_git(repo, &["remote", "get-url", "origin"])
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let (pr_available, pr_reason) = if remote.is_empty() {
+                (
+                    false,
+                    "originリモートが無いためPRを作成できません".to_string(),
+                )
+            } else {
+                (true, String::new())
+            };
+            (
+                branch,
+                !status.trim().is_empty(),
+                remote,
+                repo.clone(),
+                rel.clone(),
+                pr_available,
+                pr_reason,
+            )
+        } else {
+            (
+                String::new(),
+                false,
+                String::new(),
+                String::new(),
+                String::new(),
+                false,
+                "gitリポジトリの中にないためPRを作成できません".to_string(),
+            )
+        };
     Ok(EnvLoadResult {
         vars,
         branch,
-        dirty: !status.trim().is_empty(),
+        dirty,
         remote,
+        repo_path,
+        repo_rel,
+        pr_available,
+        pr_reason,
     })
 }
 
@@ -213,8 +268,8 @@ pub async fn env_save(
     vars: Vec<EnvVar>,
 ) -> Result<Vec<String>, String> {
     let s = settings::load(&app)?;
-    let file = resolve_env_file(&file)?;
-    let current = decrypt(&app, &s, &file).await?;
+    let ctx = sops_context(&file)?;
+    let current = decrypt(&app, &s, &ctx).await?;
     let current_map: HashMap<&str, &str> = current
         .iter()
         .map(|v| (v.name.as_str(), v.value.as_str()))
@@ -232,11 +287,12 @@ pub async fn env_save(
             text.push_str(&format!("{}={}\n", v.name, quote_value(&v.value)));
         }
         let tmp_name = ".kagiya-tmp.env";
-        let tmp_path = Path::new(&s.repo_path).join(tmp_name);
+        let tmp_path = Path::new(&ctx.cwd).join(tmp_name);
         std::fs::write(&tmp_path, &text).map_err(|e| format!("一時ファイルを作成できません: {e}"))?;
         let enc = run_sops(
             &app,
             &s,
+            &ctx,
             &[
                 "encrypt",
                 "--input-type",
@@ -244,15 +300,14 @@ pub async fn env_save(
                 "--output-type",
                 "dotenv",
                 "--filename-override",
-                &file,
+                &ctx.rel,
                 tmp_name,
             ],
         )
         .await;
         let _ = std::fs::remove_file(&tmp_path);
         let enc = enc?;
-        std::fs::write(env_file_path(&s, &file), enc)
-            .map_err(|e| format!("暗号化ファイルを書けません: {e}"))?;
+        std::fs::write(&file, enc).map_err(|e| format!("暗号化ファイルを書けません: {e}"))?;
         for v in &vars {
             if current_map.get(v.name.as_str()) != Some(&v.value.as_str()) {
                 changed.push(v.name.clone());
@@ -269,7 +324,7 @@ pub async fn env_save(
                 let json_val = serde_json::to_string(&v.value)
                     .map_err(|e| format!("値を変換できません: {e}"))?;
                 let path = format!("[\"{}\"]", v.name);
-                run_sops(&app, &s, &["set", &file, &path, &json_val]).await?;
+                run_sops(&app, &s, &ctx, &["set", &ctx.rel, &path, &json_val]).await?;
                 changed.push(v.name.clone());
             }
         }
@@ -300,13 +355,37 @@ pub async fn env_create_pr(
     title: String,
     body: String,
 ) -> Result<String, String> {
-    let s = settings::load(&app)?;
-    let file = resolve_env_file(&file)?;
-    git::create_pr(&s, &file, &title, &body).await
+    let _s = settings::load(&app)?;
+    let ctx = sops_context(&file)?;
+    let Some((repo, rel)) = &ctx.repo else {
+        return Err("gitリポジトリの中にないためPRを作成できません".to_string());
+    };
+    git::create_pr(repo, rel, &file, &title, &body).await
 }
 
 #[tauri::command]
-pub async fn deploy_status(app: tauri::AppHandle) -> Result<DeployStatus, String> {
-    let s = settings::load(&app)?;
-    git::latest_deploy(&s).await
+pub async fn deploy_status(app: tauri::AppHandle, file: String) -> Result<DeployStatus, String> {
+    let _s = settings::load(&app)?;
+    let ctx = sops_context(&file)?;
+    let Some((repo, _rel)) = &ctx.repo else {
+        return Err("gitリポジトリの中にないためデプロイ状態を確認できません".to_string());
+    };
+    git::latest_deploy(repo).await
+}
+
+/// 指定フォルダ配下の暗号化envファイル候補（絶対パス）を返す
+#[tauri::command]
+pub fn env_scan_dir(dir: String) -> Result<Vec<String>, String> {
+    let root = PathBuf::from(&dir);
+    if !root.is_dir() {
+        return Err(format!("フォルダが見つかりません: {dir}"));
+    }
+    Ok(scan_env_files(&dir)
+        .into_iter()
+        .map(|rel| {
+            root.join(rel.replace('/', "\\"))
+                .to_string_lossy()
+                .to_string()
+        })
+        .collect())
 }

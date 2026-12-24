@@ -1,5 +1,5 @@
 use crate::env::DeployStatus;
-use crate::settings::{self, Settings};
+use crate::settings;
 use crate::wsl;
 use serde_json::json;
 use std::path::Path;
@@ -20,7 +20,7 @@ pub fn run_git(repo: &str, args: &[&str]) -> Result<String, String> {
     wsl::no_window(&mut cmd);
     let out = cmd.output().map_err(|e| {
         format!(
-            "gitを起動できません（Windowsにgitが無い場合は、リポジトリをWSLのパスで指定してください）: {e}"
+            "gitを起動できません（Windowsにgitが無い場合は、envファイルをWSLのパスで登録してください）: {e}"
         )
     })?;
     if out.status.success() {
@@ -30,6 +30,45 @@ pub fn run_git(repo: &str, args: &[&str]) -> Result<String, String> {
             "gitエラー: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         ))
+    }
+}
+
+/// envファイル（絶対パス）が属するgitリポジトリを探す。
+/// 見つかれば (リポジトリのパス, リポジトリからの相対パス) を返す。
+/// リポジトリのパスは入力と同じ形式（WSL UNCパスならUNC）で返す。
+pub fn repo_for_file(file: &str) -> Option<(String, String)> {
+    let parent = Path::new(file).parent()?.to_string_lossy().to_string();
+    if parent.is_empty() {
+        return None;
+    }
+    let toplevel = run_git(&parent, &["rev-parse", "--show-toplevel"])
+        .ok()?
+        .trim()
+        .to_string();
+    if toplevel.is_empty() {
+        return None;
+    }
+    if let Some(w) = wsl::parse_wsl_unc(file) {
+        // toplevel は WSL 内のLinuxパス。相対パスを計算してUNCへ戻す
+        let rel = w.linux.strip_prefix(&toplevel)?.trim_start_matches('/');
+        if rel.is_empty() {
+            return None;
+        }
+        Some((wsl::unc_for(&w.distro, &toplevel), rel.to_string()))
+    } else {
+        let norm = |p: &str| p.replace('\\', "/").trim_end_matches('/').to_string();
+        let file_norm = norm(file);
+        let top_norm = norm(&toplevel);
+        // Windowsのパスは大文字小文字を区別しない
+        if file_norm.len() > top_norm.len()
+            && file_norm[..top_norm.len()].eq_ignore_ascii_case(&top_norm)
+            && file_norm.as_bytes()[top_norm.len()] == b'/'
+        {
+            let rel = file_norm[top_norm.len() + 1..].to_string();
+            Some((toplevel, rel))
+        } else {
+            None
+        }
     }
 }
 
@@ -71,55 +110,59 @@ fn github_client() -> Result<reqwest::Client, String> {
         .map_err(|e| format!("HTTPクライアントを作成できません: {e}"))
 }
 
+/// envファイルの変更をPRにする。repo はリポジトリのパス、rel はリポジトリ相対パス、
+/// abs_file は手元のenvファイル（絶対パス）。
 pub async fn create_pr(
-    s: &Settings,
-    file: &str,
+    repo: &str,
+    rel: &str,
+    abs_file: &str,
     title: &str,
     body: &str,
 ) -> Result<String, String> {
-    let status = run_git(&s.repo_path, &["status", "--porcelain", "--", file])?;
+    let status = run_git(repo, &["status", "--porcelain", "--", rel])?;
     if status.trim().is_empty() {
         return Err("暗号化envに変更がありません。先に保存してください".to_string());
     }
 
     // 利用中のブランチや作業ツリーには触れず、origin/main から作った一時 worktree でコミットする
-    run_git(&s.repo_path, &["fetch", "origin", "main"])
+    run_git(repo, &["fetch", "origin", "main"])
         .map_err(|e| format!("origin/mainを取得できません: {e}"))?;
     let stamp = chrono_like_stamp();
     let branch = format!("kagiya/env-{stamp}");
     let wt_rel = format!(".kagiya-worktree-{stamp}");
     run_git(
-        &s.repo_path,
+        repo,
         &["worktree", "add", "-b", &branch, &wt_rel, "origin/main"],
     )?;
 
-    let wt_repo = format!("{}/{}", s.repo_path.trim_end_matches(['\\', '/']), wt_rel);
-    let commit_msg = format!("chore(secrets): {file}を更新（kagiya）");
+    let wt_repo = format!("{}/{}", repo.trim_end_matches(['\\', '/']), wt_rel);
+    let commit_msg = format!("chore(secrets): {rel}を更新（kagiya）");
     let result = (|| -> Result<(), String> {
-        let src = Path::new(&s.repo_path).join(file);
-        let dst = Path::new(&wt_repo).join(file);
+        let dst = Path::new(&wt_repo).join(rel.replace('/', "\\"));
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("worktree側のフォルダを作成できません: {e}"))?;
         }
-        std::fs::copy(&src, &dst).map_err(|e| format!("暗号化envをコピーできません: {e}"))?;
-        run_git(&wt_repo, &["add", file])?;
+        std::fs::copy(abs_file, &dst).map_err(|e| format!("暗号化envをコピーできません: {e}"))?;
+        run_git(&wt_repo, &["add", rel])?;
         run_git(&wt_repo, &["commit", "-m", &commit_msg])?;
         run_git(&wt_repo, &["push", "-u", "origin", &branch])?;
         Ok(())
     })();
 
-    let _ = run_git(&s.repo_path, &["worktree", "remove", "--force", &wt_rel]);
+    let _ = run_git(repo, &["worktree", "remove", "--force", &wt_rel]);
     if let Err(e) = result {
-        let _ = run_git(&s.repo_path, &["branch", "-D", &branch]);
+        let _ = run_git(repo, &["branch", "-D", &branch]);
         return Err(e);
     }
 
-    let remote = run_git(&s.repo_path, &["remote", "get-url", "origin"])?;
-    let (owner, repo) = parse_owner_repo(&remote)?;
+    let remote = run_git(repo, &["remote", "get-url", "origin"])?;
+    let (owner, repo_name) = parse_owner_repo(&remote)?;
     let client = github_client()?;
     let resp = client
-        .post(format!("https://api.github.com/repos/{owner}/{repo}/pulls"))
+        .post(format!(
+            "https://api.github.com/repos/{owner}/{repo_name}/pulls"
+        ))
         .json(&json!({
             "title": title,
             "body": body,
@@ -146,13 +189,13 @@ pub async fn create_pr(
         .ok_or_else(|| "PRのURLを取得できません".to_string())
 }
 
-pub async fn latest_deploy(s: &Settings) -> Result<DeployStatus, String> {
-    let remote = run_git(&s.repo_path, &["remote", "get-url", "origin"])?;
-    let (owner, repo) = parse_owner_repo(&remote)?;
+pub async fn latest_deploy(repo: &str) -> Result<DeployStatus, String> {
+    let remote = run_git(repo, &["remote", "get-url", "origin"])?;
+    let (owner, repo_name) = parse_owner_repo(&remote)?;
     let client = github_client()?;
     let v: serde_json::Value = client
         .get(format!(
-            "https://api.github.com/repos/{owner}/{repo}/actions/runs?branch=main&per_page=1"
+            "https://api.github.com/repos/{owner}/{repo_name}/actions/runs?branch=main&per_page=1"
         ))
         .send()
         .await
