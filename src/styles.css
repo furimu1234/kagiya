@@ -338,3 +338,25 @@ select {
   font-family: Consolas, monospace;
   word-break: break-all;
 }
+
+.settings-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-close {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  font-size: 18px;
+  line-height: 1;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.settings-sidebar .side-status button.primary {
+  margin-top: 6px;
+  padding: 8px 12px;
+  font-size: 14px;
+}
