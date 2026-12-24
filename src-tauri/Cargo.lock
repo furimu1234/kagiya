@@ -2301,7 +2301,7 @@ dependencies = [
 
 [[package]]
 name = "kagiya"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "argon2",
  "keyring",
@@ -2317,6 +2317,7 @@ dependencies = [
  "tauri-plugin-process",
  "tauri-plugin-shell",
  "tauri-plugin-updater",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

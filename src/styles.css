@@ -403,3 +403,23 @@ select {
   cursor: pointer;
   color: var(--muted);
 }
+
+.connect-result {
+  border: 1px solid var(--border, #444);
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 13px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.connect-result.running {
+  color: var(--muted);
+}
+.connect-result.success {
+  border-color: #3f7d4e;
+  color: #7fc98f;
+}
+.connect-result.error {
+  border-color: #8a3b3b;
+  color: #e08a8a;
+}
