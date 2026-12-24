@@ -5,6 +5,7 @@ import { getVersion } from "@tauri-apps/api/app";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api } from "./api";
+import { TunnelStatusView, VaultTab } from "./VaultTab";
 import {
   defaultTunnel,
   type Settings,
@@ -15,9 +16,6 @@ import {
   type DeployStatus,
   type ServerConfig,
   type TunnelConfig,
-  type TunnelStatus,
-  type VaultStatus,
-  type VaultDuplicate,
 } from "./types";
 
 type Tab = "env" | "password" | "ssh";
@@ -81,19 +79,20 @@ export default function App() {
     const refreshStatus = async () => {
       try {
         const t = await api.tunnelStatus();
-        setTunnelState(t.message);
+        setTunnelState((prev) => (prev === t.message ? prev : t.message));
       } catch {
         /* 状態取得の失敗は表示しない */
       }
       try {
         const v = await api.vaultStatus();
-        setVaultReady(Boolean(v.server_url) && v.has_api_key);
+        const ready = Boolean(v.server_url) && v.has_api_key;
+        setVaultReady((prev) => (prev === ready ? prev : ready));
       } catch {
         setVaultReady(null);
       }
     };
     refreshStatus();
-    const id = setInterval(refreshStatus, 5000);
+    const id = setInterval(refreshStatus, 10000);
     return () => clearInterval(id);
   }, [tab]);
   useEffect(() => {
@@ -706,338 +705,6 @@ function EnvTab({
   );
 }
 
-function generatePassword(): string {
-  const chars =
-    "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!@#$%^&*()-_=+";
-  const buf = new Uint32Array(20);
-  crypto.getRandomValues(buf);
-  return [...buf].map((n) => chars[n % chars.length]).join("");
-}
-
-const TUNNEL_STATE_LABEL: Record<TunnelStatus["state"], string> = {
-  disabled: "無効",
-  stopped: "停止中",
-  connecting: "接続中…",
-  connected: "接続中",
-  external: "既に接続可能",
-  error: "エラー",
-};
-
-function TunnelStatusView({
-  log,
-  onStart,
-}: {
-  log: (m: string) => void;
-  /** 開始前に設定を保存したい場合（設定画面用） */
-  onStart?: () => Promise<void>;
-}) {
-  const [status, setStatus] = useState<TunnelStatus | null>(null);
-  const [busy, setBusy] = useState(false);
-
-  const refresh = useCallback(async () => {
-    try {
-      setStatus(await api.tunnelStatus());
-    } catch {
-      /* 状態取得の失敗は表示しない */
-    }
-  }, []);
-
-  useEffect(() => {
-    refresh();
-    const id = setInterval(refresh, 3000);
-    return () => clearInterval(id);
-  }, [refresh]);
-
-  const start = async () => {
-    setBusy(true);
-    try {
-      if (onStart) await onStart();
-      const st = await api.tunnelStart();
-      setStatus(st);
-      log(`SSHトンネル: ${st.message}`);
-    } catch (e) {
-      log(`SSHトンネルの開始に失敗: ${e}`);
-    } finally {
-      setBusy(false);
-    }
-  };
-  const stop = async () => {
-    setBusy(true);
-    try {
-      const st = await api.tunnelStop();
-      setStatus(st);
-      log(`SSHトンネル: ${st.message}`);
-    } catch (e) {
-      log(`SSHトンネルの停止に失敗: ${e}`);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  if (!status || status.state === "disabled") {
-    return (
-      <p className="hint">
-        SSHトンネル: 無効（設定で有効にすると、kagiyaを開いている間だけ自動で接続します）
-      </p>
-    );
-  }
-  return (
-    <div className="row">
-      <span className={status.state === "error" ? "dirty" : "hint"}>
-        SSHトンネル: {TUNNEL_STATE_LABEL[status.state]}
-        {status.message ? ` — ${status.message}` : ""}
-      </span>
-      <button onClick={start} disabled={busy}>
-        開始
-      </button>
-      <button onClick={stop} disabled={busy}>
-        停止
-      </button>
-    </div>
-  );
-}
-
-function VaultTab({
-  settings,
-  log,
-}: {
-  settings: Settings | null;
-  log: (m: string) => void;
-}) {
-  const [status, setStatus] = useState<VaultStatus | null>(null);
-  const [masterPassword, setMasterPassword] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [name, setName] = useState("");
-  const [url, setUrl] = useState("");
-  const [username, setUsername] = useState("");
-  const [password, setPassword] = useState("");
-  const [showPassword, setShowPassword] = useState(false);
-  const [notes, setNotes] = useState("");
-  const [duplicates, setDuplicates] = useState<VaultDuplicate[] | null>(null);
-  const [connectResult, setConnectResult] = useState<
-    { kind: "running" | "success" | "error"; text: string } | null
-  >(null);
-
-  const refresh = useCallback(async () => {
-    try {
-      setStatus(await api.vaultStatus());
-    } catch (e) {
-      log(`vault状態の取得失敗: ${e}`);
-    }
-  }, [log]);
-
-  useEffect(() => {
-    refresh();
-  }, [refresh]);
-
-  const connect = async () => {
-    setBusy(true);
-    setConnectResult({
-      kind: "running",
-      text: "接続テスト実行中…（ログイン・unlock・sync）",
-    });
-    try {
-      const msg = await api.vaultConnect(masterPassword);
-      setMasterPassword("");
-      log(msg);
-      await refresh();
-      setConnectResult({
-        kind: "success",
-        text: "接続できました（ログイン・unlock・sync完了）。unlock済みです。ログイン項目を登録できます。",
-      });
-    } catch (e) {
-      log(`vault接続失敗: ${e}`);
-      setConnectResult({ kind: "error", text: `接続できませんでした: ${e}` });
-      await refresh();
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const lock = async () => {
-    try {
-      await api.vaultLock();
-      setConnectResult(null);
-      log("vaultをロックしました");
-      await refresh();
-    } catch (e) {
-      log(`ロック失敗: ${e}`);
-    }
-  };
-
-  const register = async (force: boolean) => {
-    setBusy(true);
-    try {
-      if (!force) {
-        const dups = await api.vaultFindDuplicates(name, url);
-        if (dups.length > 0) {
-          setDuplicates(dups);
-          log("同名または同サイトの項目が既にあります。内容を確認してください");
-          return;
-        }
-      }
-      const msg = await api.vaultCreateLogin({ name, url, username, password, notes });
-      log(`${msg}。ブラウザ拡張で自動入力できます`);
-      setDuplicates(null);
-      setName("");
-      setUrl("");
-      setUsername("");
-      setPassword("");
-      setNotes("");
-    } catch (e) {
-      log(`vault登録失敗: ${e}`);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const vaultUrl = status?.server_url || settings?.vault_url || "";
-  if (!status) {
-    return <p className="hint">vaultの状態を確認中…</p>;
-  }
-  if (!vaultUrl || !status.has_api_key) {
-    const missing = [
-      !vaultUrl ? "vaultのURLが未保存です" : null,
-      !status.has_api_key ? "個人APIキーが未保存です" : null,
-    ].filter(Boolean);
-    return (
-      <p className="hint">
-        設定でvaultのURLと個人APIキーを登録してください（{missing.join("、")}）。
-        登録したログイン項目は、Bitwardenブラウザ拡張（サーバーURLをvaultに向ける）で
-        自動入力できます。
-      </p>
-    );
-  }
-
-  return (
-    <section className="settings">
-      <h2>vaultへの接続</h2>
-      <p className="hint">
-        サーバー: {vaultUrl}
-        {status?.user_email ? ` / ${status.user_email}` : ""}
-        {status?.has_api_key ? " / 個人APIキー保存済み" : " / 個人APIキー未保存（設定）"}
-        {status?.unlocked ? " / unlock済み" : " / ロック中"}
-      </p>
-      <TunnelStatusView log={log} />
-      {connectResult && (
-        <p className={`connect-result ${connectResult.kind}`} role="status">
-          {connectResult.kind === "success"
-            ? "✓ "
-            : connectResult.kind === "error"
-              ? "✕ "
-              : "… "}
-          {connectResult.text}
-        </p>
-      )}
-      {!status?.unlocked ? (
-        <span className="row">
-          <input
-            type="password"
-            value={masterPassword}
-            onChange={(e) => setMasterPassword(e.target.value)}
-            placeholder="マスターパスワード（保存されません）"
-            style={{ flex: 1 }}
-          />
-          <button className="primary" onClick={connect} disabled={busy || !masterPassword}>
-            {busy ? "接続テスト実行中…" : "接続テスト（ログイン・unlock・sync）"}
-          </button>
-        </span>
-      ) : (
-        <div className="row">
-          <span className="hint">接続済みです。ログイン項目を登録できます。</span>
-          <button onClick={lock} disabled={busy}>
-            ロックする
-          </button>
-        </div>
-      )}
-
-      <h2>ログイン項目を登録</h2>
-      <label>
-        名前
-        <input
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          placeholder="例: Exampleサイト"
-        />
-      </label>
-      <label>
-        URL
-        <input
-          value={url}
-          onChange={(e) => setUrl(e.target.value)}
-          placeholder="例: https://example.com/login"
-        />
-      </label>
-      <label>
-        ユーザー名
-        <input
-          value={username}
-          onChange={(e) => setUsername(e.target.value)}
-          placeholder="例: you@example.com"
-        />
-      </label>
-      <label>
-        パスワード
-        <span className="row">
-          <input
-            type={showPassword ? "text" : "password"}
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            style={{ flex: 1 }}
-          />
-          <button onClick={() => setShowPassword(!showPassword)}>
-            {showPassword ? "隠す" : "表示"}
-          </button>
-          <button
-            onClick={() => {
-              setPassword(generatePassword());
-              setShowPassword(true);
-            }}
-          >
-            生成
-          </button>
-        </span>
-      </label>
-      <label>
-        メモ
-        <input value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="任意" />
-      </label>
-
-      {duplicates && duplicates.length > 0 && (
-        <div className="server-block">
-          <p className="dirty">同名または同サイトの項目が既にあります:</p>
-          {duplicates.map((d, i) => (
-            <p key={i} className="meta">
-              {d.name}
-              {d.uris.length > 0 ? `（${d.uris.join(", ")}）` : ""}
-            </p>
-          ))}
-          <div className="row">
-            <button onClick={() => register(true)} disabled={busy}>
-              それでも登録する
-            </button>
-            <button onClick={() => setDuplicates(null)} disabled={busy}>
-              やめる
-            </button>
-          </div>
-        </div>
-      )}
-
-      <div className="row">
-        <button
-          className="primary"
-          onClick={() => register(false)}
-          disabled={busy || !status?.unlocked || !name || !username || !password}
-        >
-          vaultへ登録
-        </button>
-        {!status?.unlocked && (
-          <span className="hint">先に接続テストでunlockしてください</span>
-        )}
-      </div>
-    </section>
-  );
-}
 function SshTab({ settings, log }: { settings: Settings | null; log: (m: string) => void }) {
   const [localKeys, setLocalKeys] = useState<SshKeyInfo[]>([]);
   const [ghKeys, setGhKeys] = useState<GithubKey[]>([]);

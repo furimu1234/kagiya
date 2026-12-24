@@ -118,3 +118,62 @@ export interface VaultApiKey {
   client_id: string;
   client_secret: string;
 }
+
+/** Bitwardenアイテム種別: 1=ログイン 2=セキュアノート 3=カード 4=ID情報 */
+export type VaultItemType = 1 | 2 | 3 | 4;
+
+export interface VaultField {
+  name: string;
+  value: string;
+  /** 0=テキスト 1=非表示 2=真偽値 */
+  type: number;
+}
+
+export interface VaultItem {
+  id: string;
+  organizationId: string | null;
+  collectionIds: string[] | null;
+  folderId: string | null;
+  type: VaultItemType;
+  name: string;
+  notes: string | null;
+  favorite: boolean;
+  fields: VaultField[];
+  login?: {
+    uris: { match: number | null; uri: string }[];
+    username: string | null;
+    password: string | null;
+    totp: string | null;
+  } | null;
+  card?: {
+    cardholderName: string | null;
+    brand: string | null;
+    number: string | null;
+    expMonth: string | null;
+    expYear: string | null;
+    code: string | null;
+  } | null;
+  identity?: {
+    title: string | null;
+    firstName: string | null;
+    middleName: string | null;
+    lastName: string | null;
+    username: string | null;
+    email: string | null;
+    phone: string | null;
+    address1: string | null;
+    city: string | null;
+    postalCode: string | null;
+    country: string | null;
+  } | null;
+  secureNote?: { type: number } | null;
+  reprompt: number;
+  revisionDate?: string;
+  deletedDate?: string | null;
+  [key: string]: unknown;
+}
+
+export interface VaultFolder {
+  id: string;
+  name: string;
+}
