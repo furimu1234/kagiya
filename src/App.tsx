@@ -1,11 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { getVersion } from "@tauri-apps/api/app";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api } from "./api";
-import { TunnelStatusView, VaultTab } from "./VaultTab";
+import { TunnelStatusView, VaultTab, type VaultFilter, type VaultMeta } from "./VaultTab";
 import {
   defaultTunnel,
   type Settings,
@@ -16,6 +22,7 @@ import {
   type DeployStatus,
   type ServerConfig,
   type TunnelConfig,
+  type TunnelStatus,
 } from "./types";
 
 type Tab = "env" | "password" | "ssh";
@@ -26,6 +33,109 @@ type SettingsCategory =
   | "tunnel"
   | "servers"
   | "update";
+
+const VaultView = VaultTab;
+
+const ICONS = {
+  env: "M14 3H6v18h12V7l-4-4zM14 3v4h4M9 12h6M9 16h6",
+  ssh: "M4 5h16v14H4zM7 9l3 3-3 3M13 15h4",
+  key: "M14 10a4 4 0 1 0-3.5 4L9 15.5H7v2H5v2H3v-3l7.1-7.1M15 8h.01",
+  all: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z",
+  favorite: "M12 3l2.7 5.6 6.1.8-4.5 4.2 1.1 6-5.4-3-5.4 3 1.1-6-4.5-4.2 6.1-.8z",
+  note: "M5 3h14v18H5zM9 8h6M9 12h6M9 16h3",
+  card: "M3 6h18v12H3zM3 10h18M7 15h3",
+  identity: "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 21a8 8 0 0 1 16 0",
+  trash: "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5",
+  tag: "M3 12V3h9l9 9-9 9zM8 8h.01",
+  folder: "M3 6h6l2 2h10v11H3z",
+  settings: "M4 6h10M18 6h2M4 12h2M10 12h10M4 18h12M16 4v4M8 10v4M18 16v4",
+  eye: "M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7zM12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z",
+  eyeOff: "M3 3l18 18M10 5.2A10 10 0 0 1 12 5c6.5 0 10 7 10 7a18 18 0 0 1-3 3.8M6.2 6.5C3.5 8.4 2 12 2 12s3.5 7 10 7a10 10 0 0 0 4-.8",
+  copy: "M9 9h11v11H9zM5 15H4V4h11v1",
+  close: "M6 6l12 12M18 6L6 18",
+  plus: "M12 5v14M5 12h14",
+  refresh: "M20 11a8 8 0 1 0-2 5.5M20 4v7h-7",
+} as const;
+
+function Icon({ name }: { name: keyof typeof ICONS }) {
+  return (
+    <svg className="icon" viewBox="0 0 24 24" aria-hidden="true">
+      <path d={ICONS[name]} />
+    </svg>
+  );
+}
+
+function Help({ children }: { children: ReactNode }) {
+  return (
+    <details className="help">
+      <summary aria-label="ヘルプ" title="ヘルプ">?</summary>
+      <div>{children}</div>
+    </details>
+  );
+}
+
+function LogPanel({ lines }: { lines: string[] }) {
+  const ref = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (ref.current) ref.current.scrollTop = ref.current.scrollHeight;
+  }, [lines]);
+  return (
+    <footer className="log" ref={ref} aria-label="ログ">
+      {lines.map((l, i) => (
+        <div key={i}>{l}</div>
+      ))}
+    </footer>
+  );
+}
+
+function isEditing(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  if (target instanceof HTMLInputElement) {
+    return !["checkbox", "radio", "button"].includes(target.type);
+  }
+  return target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement;
+}
+
+const VAULT_CATEGORIES: {
+  kind: VaultFilter["kind"];
+  label: string;
+  icon: keyof typeof ICONS;
+}[] = [
+  { kind: "all", label: "すべての項目", icon: "all" },
+  { kind: "favorite", label: "お気に入り", icon: "favorite" },
+  { kind: "login", label: "ログイン", icon: "key" },
+  { kind: "note", label: "セキュアノート", icon: "note" },
+  { kind: "card", label: "カード", icon: "card" },
+  { kind: "identity", label: "ID情報", icon: "identity" },
+  { kind: "trash", label: "ゴミ箱", icon: "trash" },
+];
+
+function NavItem({
+  icon,
+  label,
+  active,
+  shortcut,
+  onClick,
+}: {
+  icon: keyof typeof ICONS;
+  label: string;
+  active?: boolean;
+  shortcut?: string;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      className={`nav-item${active ? " selected" : ""}`}
+      aria-current={active ? "page" : undefined}
+      title={shortcut ? `${label}（${shortcut}）` : label}
+      onClick={onClick}
+    >
+      <Icon name={icon} />
+      <span>{label}</span>
+    </button>
+  );
+}
 
 function mergeDetected(base: Settings, d: DetectedSetup): Settings {
   const servers = [...base.servers];
@@ -74,12 +184,16 @@ export default function App() {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [tunnelState, setTunnelState] = useState<string>("");
   const [vaultReady, setVaultReady] = useState<boolean | null>(null);
+  const [tunnelKind, setTunnelKind] = useState<TunnelStatus["state"] | "">("");
+  const [vaultFilter, setVaultFilter] = useState<VaultFilter>({ kind: "all" });
+  const [vaultMeta, setVaultMeta] = useState<VaultMeta | null>(null);
 
   useEffect(() => {
     const refreshStatus = async () => {
       try {
         const t = await api.tunnelStatus();
         setTunnelState((prev) => (prev === t.message ? prev : t.message));
+        setTunnelKind((prev) => (prev === t.state ? prev : t.state));
       } catch {
         /* 状態取得の失敗は表示しない */
       }
@@ -185,11 +299,48 @@ export default function App() {
     checkForUpdate(false);
   }, [log, checkForUpdate]);
 
-  const menu: { id: Tab; label: string }[] = [
-    { id: "env", label: "env編集" },
-    { id: "password", label: "パスワード" },
-    { id: "ssh", label: "SSH鍵" },
-  ];
+  const showVault = useCallback((filter: VaultFilter) => {
+    setVaultFilter(filter);
+    setTab("password");
+  }, []);
+
+  const handleVaultMeta = useCallback((meta: VaultMeta) => {
+    setVaultMeta((prev) => (JSON.stringify(prev) === JSON.stringify(meta) ? prev : meta));
+  }, []);
+
+  // 選択中のフォルダが削除されたら「すべての項目」へ戻す
+  const prevFolders = useRef<VaultMeta["folders"]>([]);
+  useEffect(() => {
+    const prev = prevFolders.current;
+    const next = vaultMeta?.folders ?? [];
+    prevFolders.current = next;
+    if (!vaultMeta?.unlocked || next.length === 0) return;
+    setVaultFilter((f) =>
+      f.kind === "folder" &&
+      prev.some((x) => x.id === f.value) &&
+      !next.some((x) => x.id === f.value)
+        ? { kind: "all" }
+        : f,
+    );
+  }, [vaultMeta]);
+
+  // Ctrl+1〜4 でメニュー切替（入力中とモーダル表示中は何もしない）
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+      if (!["1", "2", "3", "4"].includes(e.key)) return;
+      if (isEditing(e.target) || document.querySelector(".modal-overlay")) return;
+      e.preventDefault();
+      if (e.key === "4") {
+        setSettingsOpen(true);
+        return;
+      }
+      setSettingsOpen(false);
+      setTab(e.key === "1" ? "env" : e.key === "2" ? "password" : "ssh");
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   if (settingsOpen && settings) {
     return (
@@ -211,60 +362,121 @@ export default function App() {
     );
   }
 
+  const vaultActive = (kind: VaultFilter["kind"], value?: string) =>
+    tab === "password" && vaultFilter.kind === kind && vaultFilter.value === value;
+
   return (
     <div className="app">
       <aside className="sidebar">
-        <h1>kagiya（鍵屋）</h1>
-        <nav className="side-nav">
-          {menu.map((m) => (
-            <button
-              key={m.id}
-              className={tab === m.id ? "active" : ""}
-              onClick={() => setTab(m.id)}
-            >
-              {m.label}
-            </button>
+        <h1 className="brand">
+          <span className="brand-mark">
+            <Icon name="key" />
+          </span>
+          <span>
+            kagiya<small>鍵屋</small>
+          </span>
+        </h1>
+
+        <nav className="side-scroll">
+          <h2>メニュー</h2>
+          <NavItem icon="env" label="env編集" shortcut="Ctrl+1" active={tab === "env"} onClick={() => setTab("env")} />
+          <NavItem icon="ssh" label="SSH鍵" shortcut="Ctrl+3" active={tab === "ssh"} onClick={() => setTab("ssh")} />
+
+          <h2>パスワード</h2>
+          {VAULT_CATEGORIES.map((c) => (
+            <NavItem
+              key={c.kind}
+              icon={c.icon}
+              label={c.label}
+              shortcut={c.kind === "all" ? "Ctrl+2" : undefined}
+              active={vaultActive(c.kind)}
+              onClick={() => showVault({ kind: c.kind })}
+            />
           ))}
-          <button onClick={() => setSettingsOpen(true)}>設定</button>
-        </nav>
-        <div className="side-status">
-          {tunnelState && <div>SSHトンネル: {tunnelState}</div>}
-          {vaultReady !== null && (
-            <div>vault: {vaultReady ? "登録済み" : "未登録（設定）"}</div>
+
+          {!vaultMeta?.unlocked ? (
+            <p className="side-note">
+              {vaultMeta ? "タグ・フォルダ: ロック中" : "タグ・フォルダは接続後に表示"}
+            </p>
+          ) : (
+            <>
+              <h3>タグ</h3>
+              {vaultMeta.tags.length === 0 && <p className="side-note">なし</p>}
+              {vaultMeta.tags.map((tag) => (
+                <NavItem
+                  key={tag}
+                  icon="tag"
+                  label={tag}
+                  active={vaultActive("tag", tag)}
+                  onClick={() => showVault({ kind: "tag", value: tag })}
+                />
+              ))}
+              <h3>フォルダ</h3>
+              {vaultMeta.folders.length === 0 && <p className="side-note">なし</p>}
+              {vaultMeta.folders.map((folder) => (
+                <NavItem
+                  key={folder.id}
+                  icon="folder"
+                  label={folder.name}
+                  active={vaultActive("folder", folder.id)}
+                  onClick={() => showVault({ kind: "folder", value: folder.id })}
+                />
+              ))}
+            </>
           )}
-          {appVersion && <div>バージョン {appVersion}</div>}
+        </nav>
+
+        <div className="side-bottom">
+          <NavItem icon="settings" label="設定" shortcut="Ctrl+4" onClick={() => setSettingsOpen(true)} />
+          <div className="side-status">
+            {tunnelState && (
+              <div className="status-line" title={`SSHトンネル: ${tunnelState}`}>
+                <span className={`dot ${tunnelKind}`} />
+                <span>トンネル: {tunnelState}</span>
+              </div>
+            )}
+            {vaultReady !== null && (
+              <div className="status-line">
+                <span className={`dot ${vaultReady ? "connected" : ""}`} />
+                <span>vault: {vaultReady ? "登録済み" : "未登録（設定）"}</span>
+              </div>
+            )}
+            {appVersion && <div>バージョン {appVersion}</div>}
+          </div>
+          {updateState.kind === "available" && (
+            <div className="update">
+              <span>新しいバージョン {updateState.update.version}</span>
+              <button className="primary" onClick={installUpdate}>今すぐ更新</button>
+            </div>
+          )}
+          {updateState.kind === "downloading" && (
+            <div className="update">
+              {updateState.version} をダウンロード中…
+              {updateState.percent !== null ? ` ${updateState.percent}%` : ""}
+            </div>
+          )}
+          {updateState.kind === "installing" && (
+            <div className="update">{updateState.version} をインストール中…</div>
+          )}
         </div>
-        {updateState.kind === "available" && (
-          <span className="update">
-            新しいバージョン {updateState.update.version} があります
-            <button onClick={installUpdate}>今すぐ更新</button>
-          </span>
-        )}
-        {updateState.kind === "downloading" && (
-          <span className="update">
-            {updateState.version} をダウンロード中…
-            {updateState.percent !== null ? ` ${updateState.percent}%` : ""}
-          </span>
-        )}
-        {updateState.kind === "installing" && (
-          <span className="update">{updateState.version} をインストール中…</span>
-        )}
       </aside>
 
       <div className="content">
-        <main>
+        <main className={tab === "password" ? "main-vault" : ""}>
           {tab === "env" && settings && (
             <EnvTab settings={settings} setSettings={setSettings} log={log} />
           )}
-          {tab === "password" && <VaultTab settings={settings} log={log} />}
+          {tab === "password" && (
+            <VaultView
+              settings={settings}
+              log={log}
+              vaultFilter={vaultFilter}
+              onVaultMeta={handleVaultMeta}
+            />
+          )}
           {tab === "ssh" && <SshTab settings={settings} log={log} />}
         </main>
-
-        <footer className="log">
-          {lines.map((l, i) => (
-            <div key={i}>{l}</div>
-          ))}
-        </footer>
+        <LogPanel lines={lines} />
       </div>
     </div>
   );
@@ -532,123 +744,129 @@ function EnvTab({
   }
 
   return (
-    <section>
-      <h2>暗号化envファイル</h2>
-      {files.length === 0 && (
-        <p className="hint">
-          まだ登録がありません。ファイルを選ぶか、パスを入れて追加してください。
-          WSLの中にある場合は「WSLから自動検出」でも見つけられます。
-        </p>
-      )}
-      <div className="file-list">
-        {files.map((f) => (
-          <div key={f} className={`file-item${f === selected ? " selected" : ""}`}>
-            <button className="file-main" onClick={() => selectFile(f)} disabled={busy}>
-              <span className="file-label">
-                {dirtyFiles.has(f) ? "● " : ""}
-                {fileLabel(f)}
-              </span>
-              <span className="file-path">{f}</span>
-            </button>
-            <button onClick={() => removeFile(f)} disabled={busy}>
-              登録解除
-            </button>
-          </div>
-        ))}
-      </div>
-      <div className="row">
-        <button onClick={pickFile} disabled={busy}>
-          ファイルを選んで追加
-        </button>
-        <button onClick={scanDir} disabled={busy}>
-          フォルダから探して追加
-        </button>
-        <button onClick={detect} disabled={busy}>
-          WSLから自動検出
-        </button>
-      </div>
-      <div className="row">
-        <input
-          ref={newPathRef}
-          placeholder="パスを直接入力（例: \\\\wsl.localhost\\Ubuntu\\home\\you\\projects\\my-app\\secrets\\app.sops.env）"
-          style={{ flex: 1 }}
-        />
-        <button
-          onClick={() => {
-            const p = newPathRef.current?.value ?? "";
-            if (newPathRef.current) newPathRef.current.value = "";
-            addFile(p);
-          }}
-          disabled={busy}
-        >
-          パスを追加
-        </button>
-      </div>
+    <section className="page env-page">
+      <header className="page-head">
+        <h2>env編集</h2>
+        <div className="row">
+          <button onClick={pickFile} disabled={busy}>
+            <Icon name="plus" />ファイルを追加
+          </button>
+          <button onClick={scanDir} disabled={busy}>フォルダから追加</button>
+          <button onClick={detect} disabled={busy} title="WSL内の設定と暗号化envを探します">
+            WSLから自動検出
+          </button>
+        </div>
+      </header>
 
-      {selected && (
-        <>
-          <div className="row">
-            <button onClick={load} disabled={busy}>
-              envを読み込む
-            </button>
-            <button onClick={save} disabled={busy || !dirty}>
-              保存（再暗号化）
-            </button>
-            <button
-              onClick={createPr}
-              disabled={busy || !prAvailable}
-              title={prAvailable ? "" : prReason}
-            >
-              PRを作成
-            </button>
-            <button onClick={checkDeploy} disabled={busy || !prAvailable}>
-              デプロイ確認
-            </button>
-            {dirty && (
-              <span className="dirty">
-                変更: {[...changedNames, ...deletedNames.map((n) => `${n}(削除)`)].join(", ")}
-              </span>
-            )}
-            {!prAvailable && prReason && <span className="hint">{prReason}</span>}
-          </div>
-          {meta && <p className="meta">{meta}</p>}
-          {prUrl && (
-            <p className="meta">
-              PR:{" "}
-              <a
-                href="#"
-                onClick={(e) => {
-                  e.preventDefault();
-                  openUrl(prUrl);
-                }}
+      <details className="path-add">
+        <summary>パスを入力して追加</summary>
+        <div className="row">
+          <input
+            ref={newPathRef}
+            className="grow"
+            aria-label="暗号化envファイルのパス"
+            placeholder="例: \\\\wsl.localhost\\Ubuntu\\home\\you\\my-app\\app.sops.env"
+          />
+          <button
+            onClick={() => {
+              const p = newPathRef.current?.value ?? "";
+              if (newPathRef.current) newPathRef.current.value = "";
+              addFile(p);
+            }}
+            disabled={busy}
+          >
+            追加
+          </button>
+        </div>
+      </details>
+
+      <div className="env-layout">
+        <div className="file-list">
+          {files.length === 0 && <p className="hint">ファイルを追加してください。</p>}
+          {files.map((f) => (
+            <div key={f} className={`file-item${f === selected ? " selected" : ""}`}>
+              <button className="file-main" onClick={() => selectFile(f)} disabled={busy} title={f}>
+                <span className="file-label">
+                  <span className="truncate">{fileLabel(f)}</span>
+                  {dirtyFiles.has(f) && <span className="unsaved-dot" title="未保存" />}
+                </span>
+                <span className="file-path truncate">{f}</span>
+              </button>
+              <button
+                className="icon-button"
+                onClick={() => removeFile(f)}
+                disabled={busy}
+                title="登録解除（ファイルは消えません）"
+                aria-label={`${fileLabel(f)} の登録解除`}
               >
-                {prUrl}
-              </a>
-            </p>
-          )}
-          {deploy && (
-            <p className="meta">
-              最新デプロイ: {deploy.state} / {deploy.conclusion}（{deploy.created_at}）
-            </p>
-          )}
+                <Icon name="close" />
+              </button>
+            </div>
+          ))}
+        </div>
 
-          <table className="vars">
-            <thead>
-              <tr>
-                <th>変数名</th>
-                <th>値</th>
-                <th></th>
-              </tr>
-            </thead>
-            <tbody>
-              {vars.map((v, i) => {
-                const isChanged = original.get(v.name) !== v.value;
-                const isShown = shown.has(v.name);
-                return (
-                  <tr key={v.name} className={isChanged ? "changed" : ""}>
-                    <td className="name">{v.name}</td>
-                    <td>
+        {selected && (
+          <div className="env-editor">
+            <div className="editor-head">
+              <div className="editor-title">
+                <strong className="truncate" title={selected}>{fileLabel(selected)}</strong>
+                {dirty && <span className="badge">未保存</span>}
+              </div>
+              <div className="row">
+                <button className="primary" onClick={save} disabled={busy || !dirty} title="再暗号化して保存">
+                  保存
+                </button>
+                <button onClick={load} disabled={busy}>読み込む</button>
+                <button
+                  onClick={createPr}
+                  disabled={busy || !prAvailable}
+                  title={prAvailable ? "" : prReason}
+                >
+                  PRを作成
+                </button>
+                <button onClick={checkDeploy} disabled={busy || !prAvailable}>
+                  デプロイ確認
+                </button>
+              </div>
+            </div>
+
+            {dirty && (
+              <p className="dirty wrap">
+                変更: {[...changedNames, ...deletedNames.map((n) => `${n}(削除)`)].join(", ")}
+              </p>
+            )}
+            {!prAvailable && prReason && <p className="hint wrap">{prReason}</p>}
+            {meta && <p className="meta wrap">{meta}</p>}
+            {prUrl && (
+              <p className="meta wrap">
+                PR:{" "}
+                <a
+                  href="#"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    openUrl(prUrl);
+                  }}
+                >
+                  {prUrl}
+                </a>
+              </p>
+            )}
+            {deploy && (
+              <p className="meta wrap">
+                最新デプロイ: {deploy.state} / {deploy.conclusion}（{deploy.created_at}）
+              </p>
+            )}
+
+            {vars.length > 0 && (
+              <div className="var-list">
+                {vars.map((v, i) => {
+                  const isChanged = original.get(v.name) !== v.value;
+                  const isShown = shown.has(v.name);
+                  return (
+                    <div key={v.name} className={`var-row${isChanged ? " changed" : ""}`}>
+                      <span className="var-name" title={v.name}>{v.name}</span>
                       <input
+                        aria-label={v.name}
                         type={isShown ? "text" : "password"}
                         value={v.value}
                         onChange={(e) => {
@@ -657,50 +875,58 @@ function EnvTab({
                           setVars(next);
                         }}
                       />
-                    </td>
-                    <td className="actions">
-                      <button
-                        onClick={() => {
-                          const next = new Set(shown);
-                          if (isShown) next.delete(v.name);
-                          else next.add(v.name);
-                          setShown(next);
-                        }}
-                      >
-                        {isShown ? "隠す" : "表示"}
-                      </button>
-                      <button onClick={() => setVars(vars.filter((x) => x.name !== v.name))}>
-                        削除
-                      </button>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+                      <span className="var-actions">
+                        <button
+                          className="icon-button"
+                          title={isShown ? "隠す" : "表示"}
+                          aria-label={`${v.name} を${isShown ? "隠す" : "表示"}`}
+                          onClick={() => {
+                            const next = new Set(shown);
+                            if (isShown) next.delete(v.name);
+                            else next.add(v.name);
+                            setShown(next);
+                          }}
+                        >
+                          <Icon name={isShown ? "eyeOff" : "eye"} />
+                        </button>
+                        <button
+                          className="icon-button danger"
+                          title="削除"
+                          aria-label={`${v.name} を削除`}
+                          onClick={() => setVars(vars.filter((x) => x.name !== v.name))}
+                        >
+                          <Icon name="trash" />
+                        </button>
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
 
-          <div className="row">
-            <input ref={newNameRef} placeholder="新しい変数名（例: NEW_API_KEY）" />
-            <button
-              onClick={() => {
-                const name = newNameRef.current?.value.trim() ?? "";
-                if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
-                  log("変数名の形式が正しくありません");
-                  return;
-                }
-                if (vars.some((v) => v.name === name)) {
-                  log("その変数名は既にあります");
-                  return;
-                }
-                setVars([...vars, { name, value: "" }]);
-                if (newNameRef.current) newNameRef.current.value = "";
-              }}
-            >
-              変数を追加
-            </button>
+            <div className="row">
+              <input ref={newNameRef} className="grow" placeholder="新しい変数名（例: NEW_API_KEY）" />
+              <button
+                onClick={() => {
+                  const name = newNameRef.current?.value.trim() ?? "";
+                  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+                    log("変数名の形式が正しくありません");
+                    return;
+                  }
+                  if (vars.some((v) => v.name === name)) {
+                    log("その変数名は既にあります");
+                    return;
+                  }
+                  setVars([...vars, { name, value: "" }]);
+                  if (newNameRef.current) newNameRef.current.value = "";
+                }}
+              >
+                変数を追加
+              </button>
+            </div>
           </div>
-        </>
-      )}
+        )}
+      </div>
     </section>
   );
 }
@@ -801,121 +1027,141 @@ function SshTab({ settings, log }: { settings: Settings | null; log: (m: string)
     }
   };
 
+  const copyText = async (label: string, value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      log(`${label}をコピーしました`);
+    } catch (e) {
+      log(`コピー失敗: ${e}`);
+    }
+  };
+
+  const fingerprint = (value: string) => (
+    <div className="fingerprint">
+      <code className="truncate" title={value}>{value}</code>
+      <button
+        className="icon-button"
+        title="フィンガープリントをコピー"
+        aria-label="フィンガープリントをコピー"
+        onClick={() => copyText("フィンガープリント", value)}
+      >
+        <Icon name="copy" />
+      </button>
+    </div>
+  );
+
+  const servers = settings?.servers ?? [];
+
   return (
-    <section>
-      <h2>手元の鍵（{settings?.ssh_dir || "~/.ssh"}）</h2>
+    <section className="page ssh-page">
+      <header className="page-head">
+        <h2>SSH鍵</h2>
+      </header>
+
+      <div className="section-head">
+        <h3>手元の鍵</h3>
+        <span className="hint truncate" title={settings?.ssh_dir || "~/.ssh"}>
+          {settings?.ssh_dir || "~/.ssh"}
+        </span>
+        <button className="icon-button" onClick={refreshLocal} disabled={busy} title="再読込" aria-label="手元の鍵を再読込">
+          <Icon name="refresh" />
+        </button>
+      </div>
       <div className="row">
-        <input ref={nameRef} placeholder="鍵の名前（例: id_ed25519_server）" />
-        <input ref={commentRef} placeholder="コメント（例: you@windows）" />
-        <button onClick={generate} disabled={busy}>
+        <input ref={nameRef} className="grow" placeholder="鍵の名前（例: id_ed25519_server）" />
+        <input ref={commentRef} className="grow" placeholder="コメント（例: you@windows）" />
+        <button className="primary" onClick={generate} disabled={busy}>
           ed25519鍵を生成
         </button>
-        <button onClick={refreshLocal} disabled={busy}>
-          再読込
+      </div>
+      <ul className="key-list">
+        {localKeys.map((k) => (
+          <li key={k.name}>
+            <div className="key-info">
+              <div className="key-title">
+                <strong className="truncate" title={k.name}>{k.name}</strong>
+                <span className="hint truncate" title={k.comment}>{k.comment}</span>
+              </div>
+              {fingerprint(k.fingerprint)}
+            </div>
+            <div className="key-actions">
+              <button onClick={() => registerGh(k)} disabled={busy}>GitHubに登録</button>
+              {servers.map((s) => (
+                <button key={s.name} onClick={() => distribute(s, k)} disabled={busy}>
+                  {s.name}へ配布
+                </button>
+              ))}
+            </div>
+          </li>
+        ))}
+      </ul>
+
+      <div className="section-head">
+        <h3>GitHubに登録済み</h3>
+        <button className="icon-button" onClick={refreshGh} disabled={busy} title="再読込" aria-label="GitHubの鍵を再読込">
+          <Icon name="refresh" />
         </button>
       </div>
-      <table className="keys">
-        <thead>
-          <tr>
-            <th>名前</th>
-            <th>フィンガープリント</th>
-            <th>コメント</th>
-            <th>登録先</th>
-          </tr>
-        </thead>
-        <tbody>
-          {localKeys.map((k) => (
-            <tr key={k.name}>
-              <td className="name">{k.name}</td>
-              <td className="mono">{k.fingerprint}</td>
-              <td>{k.comment}</td>
-              <td className="actions">
-                <button onClick={() => registerGh(k)} disabled={busy}>
-                  GitHubへ
-                </button>
-                {(settings?.servers ?? []).map((s) => (
-                  <button key={s.name} onClick={() => distribute(s, k)} disabled={busy}>
-                    {s.name}へ
-                  </button>
-                ))}
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
+      <ul className="key-list">
+        {ghKeys.map((k) => (
+          <li key={k.id}>
+            <div className="key-info">
+              <div className="key-title">
+                <strong className="truncate" title={k.title}>{k.title}</strong>
+              </div>
+              {fingerprint(k.fingerprint)}
+            </div>
+            <div className="key-actions">
+              <button
+                className="danger"
+                disabled={busy}
+                onClick={async () => {
+                  try {
+                    await api.githubDeleteKey(k.id);
+                    log(`GitHubから削除しました: ${k.title}`);
+                    await refreshGh();
+                  } catch (e) {
+                    log(`削除失敗: ${e}`);
+                  }
+                }}
+              >
+                削除
+              </button>
+            </div>
+          </li>
+        ))}
+      </ul>
 
-      <h2>GitHubに登録済みの鍵</h2>
-      <div className="row">
-        <button onClick={refreshGh} disabled={busy}>
-          再読込
-        </button>
+      <div className="section-head">
+        <h3 title="authorized_keys">サーバーの鍵</h3>
       </div>
-      <table className="keys">
-        <thead>
-          <tr>
-            <th>タイトル</th>
-            <th>フィンガープリント</th>
-            <th></th>
-          </tr>
-        </thead>
-        <tbody>
-          {ghKeys.map((k) => (
-            <tr key={k.id}>
-              <td className="name">{k.title}</td>
-              <td className="mono">{k.fingerprint}</td>
-              <td className="actions">
-                <button
-                  disabled={busy}
-                  onClick={async () => {
-                    try {
-                      await api.githubDeleteKey(k.id);
-                      log(`GitHubから削除しました: ${k.title}`);
-                      await refreshGh();
-                    } catch (e) {
-                      log(`削除失敗: ${e}`);
-                    }
-                  }}
-                >
-                  削除
-                </button>
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-
-      <h2>サーバーの鍵（authorized_keys）</h2>
-      {(settings?.servers ?? []).map((s) => (
+      {servers.map((s) => (
         <div key={s.name} className="server-block">
-          <div className="row">
+          <div className="section-head">
             <strong>{s.name}</strong>
-            <span className="meta">
+            <span className="meta truncate">
               {s.user}@{s.host}:{s.port}
             </span>
-            <button onClick={() => loadServer(s)} disabled={busy}>
-              鍵一覧を取得
-            </button>
+            <button onClick={() => loadServer(s)} disabled={busy}>鍵一覧を取得</button>
           </div>
-          <table className="keys">
-            <tbody>
-              {(serverKeys[s.name] ?? []).map((k, i) => (
-                <tr key={i}>
-                  <td className="mono">{k.fingerprint}</td>
-                  <td>{k.comment}</td>
-                  <td className="actions">
-                    <button onClick={() => removeFromServer(s, k)} disabled={busy}>
-                      削除
-                    </button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          <ul className="key-list plain">
+            {(serverKeys[s.name] ?? []).map((k, i) => (
+              <li key={i}>
+                <div className="key-info">
+                  {k.comment && <span className="truncate" title={k.comment}>{k.comment}</span>}
+                  {fingerprint(k.fingerprint)}
+                </div>
+                <div className="key-actions">
+                  <button className="danger" onClick={() => removeFromServer(s, k)} disabled={busy}>
+                    削除
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
         </div>
       ))}
-      {(settings?.servers ?? []).length === 0 && (
-        <p className="hint">設定でサーバーを追加してください。</p>
-      )}
+      {servers.length === 0 && <p className="hint">設定でサーバーを追加してください。</p>}
     </section>
   );
 }
@@ -1145,33 +1391,38 @@ function SettingsScreen({
             aria-label="設定を閉じる"
             title="設定を閉じる（Esc）"
           >
-            ×
+            <Icon name="close" />
           </button>
           <h1>設定</h1>
         </div>
-        <nav className="side-nav">
+        <nav className="side-scroll">
           {categories.map((c) => (
             <button
               key={c.id}
-              className={category === c.id ? "active" : ""}
+              className={`nav-item${category === c.id ? " selected" : ""}`}
+              aria-current={category === c.id ? "page" : undefined}
               onClick={() => setCategory(c.id)}
             >
-              {c.label}
+              <span>{c.label}</span>
             </button>
           ))}
         </nav>
-        <div className="side-status">
-          {tunnelState && <div>SSHトンネル: {tunnelState}</div>}
-          {vaultReady !== null && (
-            <div>vault: {vaultReady ? "登録済み" : "未登録"}</div>
-          )}
-          {appVersion && <div>バージョン {appVersion}</div>}
+        <div className="side-bottom">
+          <div className="side-status">
+            {tunnelState && (
+              <div className="status-line" title={`SSHトンネル: ${tunnelState}`}>
+                <span>トンネル: {tunnelState}</span>
+              </div>
+            )}
+            {vaultReady !== null && (
+              <div>vault: {vaultReady ? "登録済み" : "未登録"}</div>
+            )}
+            {appVersion && <div>バージョン {appVersion}</div>}
+          </div>
           {updateState.kind === "available" && (
-            <div className="update">
-              新しいバージョン {updateState.update.version} があります
-            </div>
+            <div className="update">新しいバージョン {updateState.update.version}</div>
           )}
-          {dirty && <div className="dirty">● 未保存の変更があります</div>}
+          {dirty && <div className="dirty">● 未保存の変更</div>}
           <button className="primary" onClick={save}>
             設定を保存
           </button>
@@ -1182,16 +1433,15 @@ function SettingsScreen({
           <section className="settings" onChange={() => { draftTouched.current = true; }}>
             {category === "general" && (
               <>
+            <h2>一般</h2>
             <div className="row">
-              <button onClick={detect}>WSLから自動検出</button>
+              <button onClick={detect} title="age鍵・暗号化env・ssh configを探して入力欄へ入れます">
+                WSLから自動検出
+              </button>
               <span className="hint">
-                WSL内のage鍵・暗号化envファイル・ssh configを探して入力欄へ入れます
+                envファイル {(draft.env_file_paths ?? []).length}件（管理は「env編集」）
               </span>
             </div>
-            <p className="hint">
-              暗号化envファイルの登録・追加・解除は「env編集」で行います（
-              {(draft.env_file_paths ?? []).length}件登録中）。
-            </p>
             <label>
               age鍵ファイル（keys.txt）
               <span className="row">
@@ -1225,8 +1475,8 @@ function SettingsScreen({
               <>
             <h2>GitHubトークン</h2>
             <p className="hint">
-              PR作成とSSH鍵登録に使います。必要な権限: repo、admin:public_key。
-              {hasToken ? "（保存済み）" : "（未保存）"}{" "}
+              PR作成とSSH鍵登録に使用（権限: repo、admin:public_key）・
+              {hasToken ? "保存済み" : "未保存"}{" "}
               <a
                 href="#"
                 onClick={(e) => {
@@ -1257,11 +1507,12 @@ function SettingsScreen({
               <>
             <h2>vault（パスワード保管庫）</h2>
             <p className="hint">
-              Vaultwarden / Bitwarden互換サーバーへ、ログイン項目を登録するために使います。
-              個人APIキーはvaultのWeb画面「アカウント設定 → セキュリティ → キー →
-              個人APIキー」から確認できます（client_idは「user.」で始まります）。
-              {hasVaultApiKey ? "（保存済み）" : "（未保存）"}
+              Vaultwarden / Bitwarden互換サーバーに接続・APIキー{hasVaultApiKey ? "保存済み" : "未保存"}
             </p>
+            <Help>
+              個人APIキーはvaultのWeb画面「アカウント設定 → セキュリティ → キー」で確認できます。
+              client_idは「user.」で始まります。
+            </Help>
             <label>
               vaultのURL
               <input
@@ -1272,9 +1523,6 @@ function SettingsScreen({
             </label>
             <label>
               個人APIキー client_id
-              {hasVaultApiKey && (
-                <span className="hint">（保存済み。再入力して保存すると上書きします）</span>
-              )}
               <span className="row">
                 <input
                   value={vaultClientId}
@@ -1331,18 +1579,17 @@ function SettingsScreen({
 
             {filledFromVault && (
               <p className="dirty">
-                ● 呼び出した接続情報が入力欄に入っています（未保存）。
-                「個人APIキーを保存」を押すと保存済みの値を上書きします。
+                ● 呼び出した値は未保存です（保存すると上書き）
               </p>
             )}
             <h2>保存済みの接続先を確認</h2>
             <p className="hint">
-              呼び出し用パスワードを登録すると、そのパスワードを入力したときだけ
-              保存済みのclient_id／client_secretを入力欄へ呼び出せます。
-              パスワード自体は平文保存されません。
-              忘れた場合は、client_id／client_secretを再入力して上書き登録してください。
-              {hasRevealPassword ? "（呼び出し用パスワード登録済み）" : "（未登録）"}
+              呼び出し用パスワード: {hasRevealPassword ? "登録済み" : "未登録"}
             </p>
+            <Help>
+              このパスワードを入力したときだけ、保存済みの接続情報を入力欄へ呼び出せます。
+              パスワードは平文保存されません。忘れた場合はAPIキーを再入力して保存してください。
+            </Help>
             <div className="row">
               <button
                 className="primary"
@@ -1372,8 +1619,7 @@ function SettingsScreen({
                   {!hasRevealPassword && (
                     <>
                       <p className="hint">
-                        まず呼び出し用パスワードを登録してください（8文字以上）。
-                        次回からはこのパスワードで接続情報を呼び出せます。
+                        呼び出し用パスワードを登録してください（8文字以上）。
                       </p>
                       <label>
                         呼び出し用パスワード
@@ -1409,8 +1655,7 @@ function SettingsScreen({
                   {hasRevealPassword && (
                     <>
                       <p className="hint">
-                        呼び出し用パスワードを入力すると、保存済みのclient_id・client_secretを
-                        入力欄へ入れます。
+                        保存済みのclient_id・client_secretを入力欄へ入れます。
                       </p>
                       <label>
                         呼び出し用パスワード
@@ -1484,14 +1729,12 @@ function SettingsScreen({
             {category === "tunnel" && (
               <>
             <h2>SSHトンネル（vaultへの自動接続）</h2>
-            <p className="hint">
-              有効にすると、kagiyaを開いている間だけSSHトンネル（LocalForward）を自動で張り、
-              閉じると切ります。vaultへ直接届かない環境（VPNの代わりにSSH経由で届く場合など）で使います。
-              接続先にssh configのHost名を入れてユーザー名を空欄にすると、configの設定がそのまま使えます。
-              鍵にパスフレーズが付いている場合は対話入力をしないため、ssh-agentへの登録か
-              パスフレーズなしの鍵が必要です。変更は「設定を保存」で反映されます。
-            </p>
-            <label className="row">
+            <p className="hint">アプリ起動中だけ、SSH経由でvaultへ接続します。</p>
+            <Help>
+              ssh configのHost名を使う場合はユーザー名を空欄にします。パスフレーズ付きの鍵は
+              ssh-agentへの登録が必要です。変更は「設定を保存」で反映されます。
+            </Help>
+            <label className="check">
               <input
                 type="checkbox"
                 checked={tunnel.enabled}
@@ -1500,7 +1743,7 @@ function SettingsScreen({
               アプリ起動中にSSHトンネルを自動接続する
             </label>
             <label>
-              SSH接続先（ホスト名、またはssh configのHost名）
+              SSH接続先（ホスト名／Host名）
               <input
                 value={tunnel.host}
                 onChange={(e) => updateTunnel({ host: e.target.value })}
@@ -1508,7 +1751,7 @@ function SettingsScreen({
               />
             </label>
             <label>
-              ユーザー名（任意。空欄ならssh configの名前として接続）
+              ユーザー名（任意）
               <input
                 value={tunnel.user}
                 onChange={(e) => updateTunnel({ user: e.target.value })}
@@ -1530,7 +1773,7 @@ function SettingsScreen({
                 </button>
               </span>
             </label>
-            <div className="row">
+            <div className="field-grid">
               <label>
                 ローカルポート
                 <input
@@ -1542,7 +1785,7 @@ function SettingsScreen({
                 />
               </label>
               <label>
-                転送先ホスト（SSHサーバーから見た宛先）
+                転送先ホスト
                 <input
                   value={tunnel.remote_host}
                   onChange={(e) => updateTunnel({ remote_host: e.target.value })}
@@ -1560,12 +1803,10 @@ function SettingsScreen({
                 />
               </label>
             </div>
-            <p className="hint">
-              ローカルポート443はWindowsでは管理者権限が必要な場合があります。
-              開けない場合はkagiyaを管理者として実行するか、ローカルポートを別の番号（例:
-              8443）に変えてvaultのURLも合わせてください。既に手動トンネル等で接続できる場合は、
-              エラーにせずそのまま使います。
-            </p>
+            <Help>
+              ポート443を開けない場合は、管理者として実行するか別の番号（例: 8443）に変えて
+              vaultのURLも合わせてください。転送先はSSHサーバーから見た宛先です。
+            </Help>
             <TunnelStatusView
               log={log}
               onStart={async () => {
@@ -1582,37 +1823,54 @@ function SettingsScreen({
             <h2>サーバー</h2>
             {draft.servers.map((s, i) => (
               <div key={i} className="server-edit">
-                <input
-                  value={s.name}
-                  placeholder="名前（例: server1）"
-                  onChange={(e) => updateServer(i, { name: e.target.value })}
-                />
-                <input
-                  value={s.host}
-                  placeholder="ホスト（例: 192.168.1.10、またはssh configの名前）"
-                  onChange={(e) => updateServer(i, { host: e.target.value })}
-                />
-                <input
-                  value={s.user}
-                  placeholder="ユーザー（空欄ならssh configの名前として接続）"
-                  onChange={(e) => updateServer(i, { user: e.target.value })}
-                />
-                <input
-                  type="number"
-                  value={s.port}
-                  onChange={(e) => updateServer(i, { port: Number(e.target.value) || 22 })}
-                />
-                <span className="row">
-                  <input
-                    value={s.identity_file}
-                    placeholder="接続に使う秘密鍵"
-                    onChange={(e) => updateServer(i, { identity_file: e.target.value })}
-                  />
-                  <button onClick={() => pickFile((p) => updateServer(i, { identity_file: p }))}>
-                    選択
-                  </button>
-                </span>
+                <div className="field-grid">
+                  <label>
+                    名前
+                    <input
+                      value={s.name}
+                      placeholder="例: server1"
+                      onChange={(e) => updateServer(i, { name: e.target.value })}
+                    />
+                  </label>
+                  <label>
+                    ホスト
+                    <input
+                      value={s.host}
+                      placeholder="例: 192.168.1.10"
+                      onChange={(e) => updateServer(i, { host: e.target.value })}
+                    />
+                  </label>
+                  <label>
+                    ユーザー（任意）
+                    <input
+                      value={s.user}
+                      placeholder="例: you"
+                      onChange={(e) => updateServer(i, { user: e.target.value })}
+                    />
+                  </label>
+                  <label>
+                    ポート
+                    <input
+                      type="number"
+                      value={s.port}
+                      onChange={(e) => updateServer(i, { port: Number(e.target.value) || 22 })}
+                    />
+                  </label>
+                </div>
+                <label>
+                  秘密鍵
+                  <span className="row">
+                    <input
+                      value={s.identity_file}
+                      onChange={(e) => updateServer(i, { identity_file: e.target.value })}
+                    />
+                    <button onClick={() => pickFile((p) => updateServer(i, { identity_file: p }))}>
+                      選択
+                    </button>
+                  </span>
+                </label>
                 <button
+                  className="danger"
                   onClick={() =>
                     setDraft({ ...draft, servers: draft.servers.filter((_, j) => j !== i) })
                   }
@@ -1695,11 +1953,7 @@ function SettingsScreen({
             )}
           </section>
         </main>
-        <footer className="log">
-          {logLines.map((l, i) => (
-            <div key={i}>{l}</div>
-          ))}
-        </footer>
+        <LogPanel lines={logLines} />
       </div>
     </>
   );
