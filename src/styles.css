@@ -37,27 +37,53 @@ body {
 
 .app {
   display: flex;
-  flex-direction: column;
+  flex-direction: row;
   height: 100vh;
 }
 
-header {
+.sidebar {
+  width: 200px;
+  flex-shrink: 0;
   display: flex;
-  align-items: center;
-  gap: 16px;
-  padding: 10px 16px;
-  border-bottom: 1px solid var(--border);
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px 12px;
+  border-right: 1px solid var(--border);
   background: var(--surface);
 }
 
-header h1 {
+.sidebar h1 {
   font-size: 17px;
-  margin: 0;
+  margin: 0 4px;
 }
 
-nav {
+.side-nav {
   display: flex;
+  flex-direction: column;
   gap: 6px;
+}
+
+.side-nav button {
+  text-align: left;
+  padding: 8px 12px;
+  font-size: 14px;
+}
+
+.side-status {
+  margin-top: auto;
+  color: var(--muted);
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  word-break: break-all;
+}
+
+.content {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
 }
 
 button {
@@ -87,11 +113,12 @@ button.primary {
 }
 
 .update {
-  margin-left: auto;
   color: var(--accent);
   display: flex;
+  flex-direction: column;
   gap: 8px;
-  align-items: center;
+  align-items: flex-start;
+  font-size: 12.5px;
 }
 
 main {
