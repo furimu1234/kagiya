@@ -5,16 +5,19 @@ import { getVersion } from "@tauri-apps/api/app";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api } from "./api";
-import type {
-  Settings,
-  DetectedSetup,
-  EnvVar,
-  SshKeyInfo,
-  GithubKey,
-  DeployStatus,
-  ServerConfig,
-  VaultStatus,
-  VaultDuplicate,
+import {
+  defaultTunnel,
+  type Settings,
+  type DetectedSetup,
+  type EnvVar,
+  type SshKeyInfo,
+  type GithubKey,
+  type DeployStatus,
+  type ServerConfig,
+  type TunnelConfig,
+  type TunnelStatus,
+  type VaultStatus,
+  type VaultDuplicate,
 } from "./types";
 
 type Tab = "env" | "password" | "ssh" | "settings";
@@ -658,6 +661,89 @@ function generatePassword(): string {
   return [...buf].map((n) => chars[n % chars.length]).join("");
 }
 
+const TUNNEL_STATE_LABEL: Record<TunnelStatus["state"], string> = {
+  disabled: "無効",
+  stopped: "停止中",
+  connecting: "接続中…",
+  connected: "接続中",
+  external: "既に接続可能",
+  error: "エラー",
+};
+
+function TunnelStatusView({
+  log,
+  onStart,
+}: {
+  log: (m: string) => void;
+  /** 開始前に設定を保存したい場合（設定タブ用） */
+  onStart?: () => Promise<void>;
+}) {
+  const [status, setStatus] = useState<TunnelStatus | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const refresh = useCallback(async () => {
+    try {
+      setStatus(await api.tunnelStatus());
+    } catch {
+      /* 状態取得の失敗は表示しない */
+    }
+  }, []);
+
+  useEffect(() => {
+    refresh();
+    const id = setInterval(refresh, 3000);
+    return () => clearInterval(id);
+  }, [refresh]);
+
+  const start = async () => {
+    setBusy(true);
+    try {
+      if (onStart) await onStart();
+      const st = await api.tunnelStart();
+      setStatus(st);
+      log(`SSHトンネル: ${st.message}`);
+    } catch (e) {
+      log(`SSHトンネルの開始に失敗: ${e}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const stop = async () => {
+    setBusy(true);
+    try {
+      const st = await api.tunnelStop();
+      setStatus(st);
+      log(`SSHトンネル: ${st.message}`);
+    } catch (e) {
+      log(`SSHトンネルの停止に失敗: ${e}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (!status || status.state === "disabled") {
+    return (
+      <p className="hint">
+        SSHトンネル: 無効（設定タブで有効にすると、kagiyaを開いている間だけ自動で接続します）
+      </p>
+    );
+  }
+  return (
+    <div className="row">
+      <span className={status.state === "error" ? "dirty" : "hint"}>
+        SSHトンネル: {TUNNEL_STATE_LABEL[status.state]}
+        {status.message ? ` — ${status.message}` : ""}
+      </span>
+      <button onClick={start} disabled={busy}>
+        開始
+      </button>
+      <button onClick={stop} disabled={busy}>
+        停止
+      </button>
+    </div>
+  );
+}
+
 function VaultTab({
   settings,
   log,
@@ -756,6 +842,7 @@ function VaultTab({
         {status?.has_api_key ? " / 個人APIキー保存済み" : " / 個人APIキー未保存（設定タブ）"}
         {status?.unlocked ? " / unlock済み" : " / ロック中"}
       </p>
+      <TunnelStatusView log={log} />
       {!status?.unlocked ? (
         <span className="row">
           <input
@@ -1171,6 +1258,11 @@ function SettingsTab({
     setDraft({ ...draft, servers });
   };
 
+  const tunnel: TunnelConfig = draft.tunnel ?? defaultTunnel;
+  const updateTunnel = (patch: Partial<TunnelConfig>) => {
+    setDraft({ ...draft, tunnel: { ...tunnel, ...patch } });
+  };
+
   return (
     <section className="settings">
       <div className="row">
@@ -1279,6 +1371,97 @@ function SettingsTab({
           </button>
         </span>
       </label>
+
+      <h2>SSHトンネル（vaultへの自動接続）</h2>
+      <p className="hint">
+        有効にすると、kagiyaを開いている間だけSSHトンネル（LocalForward）を自動で張り、
+        閉じると切ります。vaultへ直接届かない環境（VPNの代わりにSSH経由で届く場合など）で使います。
+        接続先にssh configのHost名を入れてユーザー名を空欄にすると、configの設定がそのまま使えます。
+        鍵にパスフレーズが付いている場合は対話入力をしないため、ssh-agentへの登録か
+        パスフレーズなしの鍵が必要です。変更は「設定を保存」で反映されます。
+      </p>
+      <label className="row">
+        <input
+          type="checkbox"
+          checked={tunnel.enabled}
+          onChange={(e) => updateTunnel({ enabled: e.target.checked })}
+        />
+        アプリ起動中にSSHトンネルを自動接続する
+      </label>
+      <label>
+        SSH接続先（ホスト名、またはssh configのHost名）
+        <input
+          value={tunnel.host}
+          onChange={(e) => updateTunnel({ host: e.target.value })}
+          placeholder="例: server.example.com（またはssh configの名前）"
+        />
+      </label>
+      <label>
+        ユーザー名（任意。空欄ならssh configの名前として接続）
+        <input
+          value={tunnel.user}
+          onChange={(e) => updateTunnel({ user: e.target.value })}
+          placeholder="例: you"
+        />
+      </label>
+      <label>
+        秘密鍵ファイル（任意）
+        <span className="row">
+          <input
+            value={tunnel.identity_file}
+            onChange={(e) => updateTunnel({ identity_file: e.target.value })}
+            placeholder="例: C:\\Users\\you\\.ssh\\id_ed25519_server"
+          />
+          <button
+            onClick={() => pickFile((p) => updateTunnel({ identity_file: p }))}
+          >
+            選択
+          </button>
+        </span>
+      </label>
+      <div className="row">
+        <label>
+          ローカルポート
+          <input
+            type="number"
+            value={tunnel.local_port}
+            onChange={(e) =>
+              updateTunnel({ local_port: Number(e.target.value) || 443 })
+            }
+          />
+        </label>
+        <label>
+          転送先ホスト（SSHサーバーから見た宛先）
+          <input
+            value={tunnel.remote_host}
+            onChange={(e) => updateTunnel({ remote_host: e.target.value })}
+            placeholder="例: 127.0.0.1"
+          />
+        </label>
+        <label>
+          転送先ポート
+          <input
+            type="number"
+            value={tunnel.remote_port}
+            onChange={(e) =>
+              updateTunnel({ remote_port: Number(e.target.value) || 8443 })
+            }
+          />
+        </label>
+      </div>
+      <p className="hint">
+        ローカルポート443はWindowsでは管理者権限が必要な場合があります。
+        開けない場合はkagiyaを管理者として実行するか、ローカルポートを別の番号（例:
+        8443）に変えてvaultのURLも合わせてください。既に手動トンネル等で接続できる場合は、
+        エラーにせずそのまま使います。
+      </p>
+      <TunnelStatusView
+        log={log}
+        onStart={async () => {
+          await api.saveSettings(draft);
+          setSettings(draft);
+        }}
+      />
 
       <h2>サーバー</h2>
       {draft.servers.map((s, i) => (

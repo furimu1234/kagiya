@@ -14,6 +14,33 @@ export interface DetectedSetup {
   notes: string[];
 }
 
+export interface TunnelConfig {
+  enabled: boolean;
+  host: string;
+  user: string;
+  identity_file: string;
+  local_port: number;
+  remote_host: string;
+  remote_port: number;
+}
+
+export interface TunnelStatus {
+  state: "disabled" | "stopped" | "connecting" | "connected" | "external" | "error";
+  message: string;
+  enabled: boolean;
+  local_port: number;
+}
+
+export const defaultTunnel: TunnelConfig = {
+  enabled: false,
+  host: "",
+  user: "",
+  identity_file: "",
+  local_port: 443,
+  remote_host: "127.0.0.1",
+  remote_port: 8443,
+};
+
 export interface Settings {
   /** 旧形式（v0.2.x）。移行のためだけに保持する */
   repo_path: string;
@@ -25,6 +52,7 @@ export interface Settings {
   ssh_dir: string;
   servers: ServerConfig[];
   vault_url: string;
+  tunnel: TunnelConfig;
 }
 
 export interface EnvVar {

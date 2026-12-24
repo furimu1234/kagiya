@@ -10,6 +10,7 @@ import type {
   VaultStatus,
   VaultLoginItem,
   VaultDuplicate,
+  TunnelStatus,
 } from "./types";
 
 export const api = {
@@ -54,4 +55,8 @@ export const api = {
     invoke<VaultDuplicate[]>("vault_find_duplicates", { name, url }),
   vaultCreateLogin: (item: VaultLoginItem) =>
     invoke<string>("vault_create_login", { item }),
+
+  tunnelStatus: () => invoke<TunnelStatus>("tunnel_status"),
+  tunnelStart: () => invoke<TunnelStatus>("tunnel_start"),
+  tunnelStop: () => invoke<TunnelStatus>("tunnel_stop"),
 };

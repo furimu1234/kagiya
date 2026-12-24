@@ -188,6 +188,8 @@ pub fn vault_set_api_key(client_id: String, client_secret: String) -> Result<(),
 /// 接続テスト: サーバー設定 → APIキーでログイン → マスターパスワードでunlock → sync
 #[tauri::command]
 pub fn vault_connect(app: tauri::AppHandle, master_password: String) -> Result<String, String> {
+    // SSHトンネルが有効なら、落ちていたら張り直してから接続する
+    crate::tunnel::ensure_for_vault(&app)?;
     let s = settings::load(&app)?;
     let url = s.vault_url.trim().trim_end_matches('/');
     if url.is_empty() {
@@ -307,6 +309,7 @@ pub fn vault_find_duplicates(
     name: String,
     url: String,
 ) -> Result<Vec<VaultDuplicate>, String> {
+    crate::tunnel::ensure_for_vault(&app)?;
     let session = session_token()?;
     let out = run_bw(
         &app,
@@ -351,6 +354,7 @@ pub fn vault_find_duplicates(
 /// ログイン項目をvaultへ登録する（ブラウザ拡張で自動入力できるlogin型・URIs付き）
 #[tauri::command]
 pub fn vault_create_login(app: tauri::AppHandle, item: VaultLoginItem) -> Result<String, String> {
+    crate::tunnel::ensure_for_vault(&app)?;
     let session = session_token()?;
     if item.name.trim().is_empty() {
         return Err("名前を入力してください".to_string());

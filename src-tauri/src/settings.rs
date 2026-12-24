@@ -13,6 +13,56 @@ pub struct ServerConfig {
     pub identity_file: String,
 }
 
+/// SSHトンネル（LocalForward）の自動接続設定。秘密は含まない
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TunnelConfig {
+    /// アプリ起動中に自動でトンネルを張るか（既定: 無効）
+    #[serde(default)]
+    pub enabled: bool,
+    /// SSH接続先（ホスト名、またはssh configのHost名）
+    #[serde(default)]
+    pub host: String,
+    /// ユーザー名（空欄なら接続先をssh configのHost名として扱う）
+    #[serde(default)]
+    pub user: String,
+    /// 秘密鍵ファイル（任意）
+    #[serde(default)]
+    pub identity_file: String,
+    /// ローカルポート（既定: 443）
+    #[serde(default = "default_local_port")]
+    pub local_port: u16,
+    /// 転送先ホスト（SSHサーバーから見た宛先。既定: 127.0.0.1）
+    #[serde(default = "default_remote_host")]
+    pub remote_host: String,
+    /// 転送先ポート（既定: 8443）
+    #[serde(default = "default_remote_port")]
+    pub remote_port: u16,
+}
+
+fn default_local_port() -> u16 {
+    443
+}
+fn default_remote_host() -> String {
+    "127.0.0.1".to_string()
+}
+fn default_remote_port() -> u16 {
+    8443
+}
+
+impl Default for TunnelConfig {
+    fn default() -> Self {
+        TunnelConfig {
+            enabled: false,
+            host: String::new(),
+            user: String::new(),
+            identity_file: String::new(),
+            local_port: default_local_port(),
+            remote_host: default_remote_host(),
+            remote_port: default_remote_port(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     /// 旧形式（v0.2.x）: リポジトリの場所。env_file_paths への移行のためだけに残す
@@ -33,6 +83,9 @@ pub struct Settings {
     /// vault（Vaultwarden / Bitwarden互換サーバー）のURL。秘密ではないので平文で保存する
     #[serde(default)]
     pub vault_url: String,
+    /// SSHトンネル自動接続の設定
+    #[serde(default)]
+    pub tunnel: TunnelConfig,
 }
 
 impl Default for Settings {
@@ -53,6 +106,7 @@ impl Default for Settings {
             ssh_dir: home.join(".ssh").to_string_lossy().to_string(),
             servers: Vec::new(),
             vault_url: String::new(),
+            tunnel: TunnelConfig::default(),
         }
     }
 }
@@ -145,7 +199,10 @@ pub fn save_settings(app: tauri::AppHandle, mut settings: Settings) -> Result<()
     let path = settings_path(&app)?;
     let text = serde_json::to_string_pretty(&settings)
         .map_err(|e| format!("設定を変換できません: {e}"))?;
-    fs::write(&path, text).map_err(|e| format!("設定を保存できません: {e}"))
+    fs::write(&path, text).map_err(|e| format!("設定を保存できません: {e}"))?;
+    // トンネル設定の変更（有効化・接続先変更・無効化）を即座に反映する
+    crate::tunnel::reconcile_async(&app);
+    Ok(())
 }
 
 const KEYRING_SERVICE: &str = "kagiya";
@@ -365,6 +422,23 @@ mod tests {
         // 二度目の正規化でも増えない
         normalize(&mut s);
         assert_eq!(s.env_file_paths.len(), 2);
+    }
+
+    #[test]
+    fn old_settings_without_tunnel_get_defaults() {
+        // v0.3.0以前の設定ファイル（tunnel項目なし）を読んでも壊れない
+        let text = r#"{
+            "env_file_paths": [],
+            "age_key_path": "keys.txt",
+            "ssh_dir": ".ssh",
+            "servers": [],
+            "vault_url": "https://vault.example.com"
+        }"#;
+        let s: Settings = serde_json::from_str(text).unwrap();
+        assert!(!s.tunnel.enabled);
+        assert_eq!(s.tunnel.local_port, 443);
+        assert_eq!(s.tunnel.remote_host, "127.0.0.1");
+        assert_eq!(s.tunnel.remote_port, 8443);
     }
 
     #[test]
