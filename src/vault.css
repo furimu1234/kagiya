@@ -397,7 +397,7 @@ button.vault-iconbtn.is-done:hover:not(:disabled) {
   top: calc(100% + 6px);
   right: 0;
   z-index: 10;
-  width: 180px;
+  width: 200px;
   padding: 5px;
   border: 1px solid var(--border);
   border-radius: 10px;
@@ -844,6 +844,107 @@ button.vault-iconbtn.is-done:hover:not(:disabled) {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
+}
+
+/* ---- ブラウザからインポート ---- */
+.vault-import {
+  width: min(560px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+}
+.vault-import .vault-import-title {
+  margin: 0 0 14px;
+  font-size: 16px;
+  font-weight: 700;
+}
+.vault-import-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.vault-import-body > p {
+  margin: 0;
+}
+.vault-import-browsers {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.vault-shell .vault-import-browsers .vault-btn {
+  min-height: 40px;
+}
+.vault-shell .vault-import-browsers .vault-btn[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--vault-selected);
+  font-weight: 600;
+}
+.vault-import-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.vault-import-csv {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--vault-line);
+}
+.vault-import-summary {
+  font-weight: 600;
+}
+.vault-import-list {
+  max-height: 38vh;
+  min-height: 80px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  list-style: none;
+}
+.vault-import-list > li {
+  /* 件数が多くても、画面外の行の描画を省く */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 52px;
+}
+.vault-import-list > li + li {
+  border-top: 1px solid var(--vault-line);
+}
+.vault-import-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 12px;
+}
+.vault-import-row:hover {
+  background: var(--vault-hover);
+}
+.vault-import-row input,
+.vault-import-row .vault-chip {
+  flex-shrink: 0;
+}
+.vault-import-secret {
+  flex-shrink: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+.vault-import-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+}
+.vault-import-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+.vault-import .vault-dialog-actions {
+  flex-wrap: wrap;
 }
 
 /* ---- 狭い幅: 一覧と詳細を切り替えて1ペインにする ---- */

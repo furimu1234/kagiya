@@ -177,3 +177,42 @@ export interface VaultFolder {
   id: string;
   name: string;
 }
+
+export type BrowserKind = "chrome" | "firefox";
+
+export interface BrowserProfile {
+  id: string;
+  label: string;
+}
+
+export interface BrowserSources {
+  /** 直接読み取りに対応した環境（Windows）かどうか */
+  supported: boolean;
+  chrome: BrowserProfile[];
+  firefox: BrowserProfile[];
+}
+
+/** パスワードは画面へ渡らない */
+export interface BrowserPreviewEntry {
+  index: number;
+  name: string;
+  url: string;
+  username: string;
+  duplicate: boolean;
+}
+
+export interface BrowserPreview {
+  token: number;
+  source: BrowserKind;
+  entries: BrowserPreviewEntry[];
+  unreadable: number;
+  /** ブラウザ側の追加保護で読み取れない件数 */
+  protected: number;
+}
+
+export interface BrowserLoadResult {
+  needs_master_password: boolean;
+  preview: BrowserPreview | null;
+}
+
+export type BrowserSaveResult = "created" | "updated" | "skipped";

@@ -1,3 +1,4 @@
+mod browser_import;
 mod env;
 mod git;
 mod github;
@@ -56,6 +57,11 @@ pub fn run() {
             vault::vault_restore_item,
             vault::vault_get_totp,
             vault::vault_sync,
+            browser_import::browser_import_sources,
+            browser_import::browser_import_load,
+            browser_import::browser_import_load_csv,
+            browser_import::browser_import_save,
+            browser_import::browser_import_finish,
             tunnel::tunnel_status,
             tunnel::tunnel_start,
             tunnel::tunnel_stop,
