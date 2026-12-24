@@ -185,6 +185,81 @@ pub fn vault_set_api_key(client_id: String, client_secret: String) -> Result<(),
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct VaultApiKey {
+    pub client_id: String,
+    pub client_secret: String,
+}
+
+/// 保存済みの個人APIキーを資格情報ストアから読み出す（接続先確認用）。
+/// 画面側では既定で伏せ字にし、表示ボタンで一時表示する。
+const KEYRING_REVEAL_HASH: &str = "vault-reveal-password-hash";
+
+fn hash_reveal_password(password: &str) -> Result<String, String> {
+    use argon2::password_hash::{rand_core::OsRng, PasswordHasher, SaltString};
+    let salt = SaltString::generate(&mut OsRng);
+    argon2::Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map(|h| h.to_string())
+        .map_err(|e| format!("呼び出し用パスワードを保存できません: {e}"))
+}
+
+fn verify_reveal_password(password: &str, hash: &str) -> bool {
+    use argon2::password_hash::{PasswordHash, PasswordVerifier};
+    let Ok(parsed) = PasswordHash::new(hash) else {
+        return false;
+    };
+    argon2::Argon2::default()
+        .verify_password(password.as_bytes(), &parsed)
+        .is_ok()
+}
+
+/// 呼び出し用パスワードが登録済みかどうか
+#[tauri::command]
+pub fn vault_reveal_password_status() -> bool {
+    settings::keyring_get(KEYRING_REVEAL_HASH).is_ok()
+}
+
+/// 呼び出し用パスワードを登録・変更する。平文は保存せずArgon2idハッシュのみ保存する。
+/// 既に登録済みの場合は現在のパスワードの照合を求める。
+#[tauri::command]
+pub fn vault_set_reveal_password(
+    current_password: Option<String>,
+    new_password: String,
+) -> Result<(), String> {
+    if new_password.len() < 8 {
+        return Err("呼び出し用パスワードは8文字以上にしてください".to_string());
+    }
+    if let Ok(existing) = settings::keyring_get(KEYRING_REVEAL_HASH) {
+        let current = current_password.unwrap_or_default();
+        if !verify_reveal_password(&current, &existing) {
+            return Err("現在の呼び出し用パスワードが違います".to_string());
+        }
+    }
+    let hash = hash_reveal_password(&new_password)?;
+    settings::keyring_set(KEYRING_REVEAL_HASH, &hash)
+}
+
+/// 保存済みの個人APIキーを資格情報ストアから読み出す（接続先確認用）。
+/// 呼び出し用パスワードの照合ができたときだけ返す。
+#[tauri::command]
+pub fn vault_get_api_key(reveal_password: String) -> Result<VaultApiKey, String> {
+    let hash = settings::keyring_get(KEYRING_REVEAL_HASH).map_err(|_| {
+        "呼び出し用パスワードが未登録です。先に登録してください".to_string()
+    })?;
+    if !verify_reveal_password(&reveal_password, &hash) {
+        return Err("呼び出し用パスワードが違います".to_string());
+    }
+    let client_id = settings::keyring_get(KEYRING_CLIENT_ID)
+        .map_err(|_| "個人APIキーが未保存です".to_string())?;
+    let client_secret = settings::keyring_get(KEYRING_CLIENT_SECRET)
+        .map_err(|_| "個人APIキーが未保存です".to_string())?;
+    Ok(VaultApiKey {
+        client_id,
+        client_secret,
+    })
+}
+
 /// 接続テスト: サーバー設定 → APIキーでログイン → マスターパスワードでunlock → sync
 #[tauri::command]
 pub fn vault_connect(app: tauri::AppHandle, master_password: String) -> Result<String, String> {
@@ -414,6 +489,14 @@ pub fn vault_create_login(app: tauri::AppHandle, item: VaultLoginItem) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reveal_password_hash_verifies() {
+        let hash = hash_reveal_password("correct horse battery").unwrap();
+        assert!(verify_reveal_password("correct horse battery", &hash));
+        assert!(!verify_reveal_password("wrong password", &hash));
+        assert!(!hash.contains("correct horse"));
+    }
 
     #[test]
     fn host_extraction() {

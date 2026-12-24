@@ -10,13 +10,14 @@ import type {
   VaultStatus,
   VaultLoginItem,
   VaultDuplicate,
+  VaultApiKey,
   TunnelStatus,
 } from "./types";
 
 export const api = {
   getSettings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) =>
-    invoke<void>("save_settings", { settings }),
+    invoke<Settings>("save_settings", { settings }),
   setGithubToken: (token: string) =>
     invoke<void>("set_github_token", { token }),
   hasGithubToken: () => invoke<boolean>("has_github_token"),
@@ -48,6 +49,12 @@ export const api = {
   vaultStatus: () => invoke<VaultStatus>("vault_status"),
   vaultSetApiKey: (clientId: string, clientSecret: string) =>
     invoke<void>("vault_set_api_key", { clientId, clientSecret }),
+  vaultGetApiKey: (revealPassword: string) =>
+    invoke<VaultApiKey>("vault_get_api_key", { revealPassword }),
+  vaultRevealPasswordStatus: () =>
+    invoke<boolean>("vault_reveal_password_status"),
+  vaultSetRevealPassword: (currentPassword: string | null, newPassword: string) =>
+    invoke<void>("vault_set_reveal_password", { currentPassword, newPassword }),
   vaultConnect: (masterPassword: string) =>
     invoke<string>("vault_connect", { masterPassword }),
   vaultLock: () => invoke<void>("vault_lock"),

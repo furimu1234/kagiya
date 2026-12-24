@@ -113,3 +113,8 @@ export interface VaultDuplicate {
   name: string;
   uris: string[];
 }
+
+export interface VaultApiKey {
+  client_id: string;
+  client_secret: string;
+}
