@@ -1,6 +1,7 @@
 mod browser_import;
 mod env;
 mod git;
+mod git_signing;
 mod github;
 mod settings;
 mod ssh;
@@ -32,6 +33,7 @@ pub fn run() {
             env::env_create_pr,
             env::deploy_status,
             ssh::ssh_list_keys,
+            ssh::ssh_list_wsl_keys,
             ssh::ssh_generate,
             github::github_list_keys,
             github::github_register_key,
@@ -65,6 +67,12 @@ pub fn run() {
             tunnel::tunnel_status,
             tunnel::tunnel_start,
             tunnel::tunnel_stop,
+            wsl::wsl_list_distros,
+            wsl::wsl_convert_path,
+            git_signing::git_signing_status,
+            git_signing::git_signing_apply,
+            git_signing::git_signing_remove,
+            git_signing::git_signing_test,
         ])
         .build(tauri::generate_context!())
         .expect("error while building kagiya");

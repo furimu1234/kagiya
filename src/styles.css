@@ -718,6 +718,70 @@
     flex-shrink: 0;
   }
 
+  .key-group {
+    font-size: 12.5px;
+    color: var(--muted);
+    margin: 12px 0 4px;
+  }
+
+  .distro-list {
+    list-style: none;
+    margin: 6px 0;
+    padding: 0;
+  }
+
+  .distro-list li {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 10px;
+    padding: 2px 0;
+  }
+
+  .sign-panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 6px 14px;
+  }
+
+  .sign-fields {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr));
+    gap: 8px 12px;
+    margin: 6px 0;
+  }
+
+  .sign-fields label {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+    font-size: 12.5px;
+  }
+
+  .sign-fields select,
+  .sign-fields input {
+    width: 100%;
+  }
+
+  .sign-status {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 2px 12px;
+    margin: 8px 0;
+    font-size: 12.5px;
+  }
+
+  .sign-status dt {
+    color: var(--muted);
+  }
+
+  .sign-status dd {
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+
   .fingerprint {
     display: flex;
     align-items: center;
