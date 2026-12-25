@@ -23,6 +23,9 @@ import {
   type ServerConfig,
   type TunnelConfig,
   type TunnelStatus,
+  type WslDistro,
+  type GitSigningStatus,
+  type GitSigningTest,
 } from "./types";
 
 type Tab = "env" | "password" | "ssh";
@@ -522,6 +525,12 @@ function EnvTab({
   const newNameRef = useRef<HTMLInputElement>(null);
   const newPathRef = useRef<HTMLInputElement>(null);
   const cacheRef = useRef<Map<string, EnvFileSnapshot>>(new Map());
+  const distroRef = useRef<HTMLSelectElement>(null);
+  const [distros, setDistros] = useState<WslDistro[]>([]);
+
+  useEffect(() => {
+    api.wslListDistros().then(setDistros).catch(() => {});
+  }, []);
 
   useEffect(() => {
     if (files.length > 0 && !files.includes(selected)) {
@@ -623,6 +632,27 @@ function EnvTab({
     } catch (e) {
       log(`envファイルの追加に失敗: ${e}`);
     }
+  };
+
+  const addTypedPath = async () => {
+    const input = newPathRef.current;
+    if (!input) return;
+    let path = input.value.trim();
+    // 先頭の「/」が1個ならWSLのLinuxパス（「//」はUNCとして扱う）
+    if (/^\/(?!\/)/.test(path)) {
+      setBusy(true);
+      try {
+        const distro = distroRef.current?.value || null;
+        path = (await api.wslConvertPath(path, distro)).windows_path;
+      } catch (e) {
+        log(`パスの変換に失敗: ${e}`);
+        return;
+      } finally {
+        setBusy(false);
+      }
+    }
+    input.value = "";
+    await addFile(path);
   };
 
   const pickFile = async () => {
@@ -765,16 +795,20 @@ function EnvTab({
             ref={newPathRef}
             className="grow"
             aria-label="暗号化envファイルのパス"
-            placeholder="例: \\\\wsl.localhost\\Ubuntu\\home\\you\\my-app\\app.sops.env"
+            placeholder="例: /home/you/my-app/app.sops.env（UNC・Windowsパスも可）"
           />
-          <button
-            onClick={() => {
-              const p = newPathRef.current?.value ?? "";
-              if (newPathRef.current) newPathRef.current.value = "";
-              addFile(p);
-            }}
-            disabled={busy}
+          <select
+            ref={distroRef}
+            aria-label="Linuxパスのディストリビューション"
+            title="/ で始まるパスに使うWSLディストリビューション"
+            disabled={distros.length === 0}
           >
+            <option value="">{distros.length === 0 ? "WSLなし" : "既定のWSL"}</option>
+            {distros.map((d) => (
+              <option key={d.name} value={d.name}>{d.name}</option>
+            ))}
+          </select>
+          <button onClick={addTypedPath} disabled={busy}>
             追加
           </button>
         </div>
@@ -931,11 +965,232 @@ function EnvTab({
   );
 }
 
+function GitSigningPanel({
+  distros,
+  windowsKeys,
+  wslKeys,
+  log,
+}: {
+  distros: WslDistro[];
+  windowsKeys: SshKeyInfo[];
+  wslKeys: Record<string, SshKeyInfo[]>;
+  log: (m: string) => void;
+}) {
+  const [target, setTarget] = useState("windows");
+  const [status, setStatus] = useState<GitSigningStatus | null>(null);
+  const [statusError, setStatusError] = useState("");
+  const [keyId, setKeyId] = useState("");
+  const [result, setResult] = useState<GitSigningTest | null>(null);
+  const [busy, setBusy] = useState(false);
+  const emailRef = useRef<HTMLInputElement>(null);
+  // 対象を切り替えた後に届いた古い応答は捨てる
+  const targetRef = useRef(target);
+
+  const loadStatus = async (t: string) => {
+    setStatusError("");
+    try {
+      const s = await api.gitSigningStatus(t);
+      if (targetRef.current !== t) return;
+      setStatus(s);
+      if (emailRef.current && !emailRef.current.value) emailRef.current.value = s.user_email;
+    } catch (e) {
+      if (targetRef.current !== t) return;
+      setStatus(null);
+      setStatusError(String(e));
+      log(`署名設定の取得失敗: ${e}`);
+    }
+  };
+
+  useEffect(() => {
+    loadStatus(targetRef.current);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const changeTarget = (t: string) => {
+    targetRef.current = t;
+    setTarget(t);
+    setStatus(null);
+    setKeyId("");
+    setResult(null);
+    if (emailRef.current) emailRef.current.value = "";
+    loadStatus(t);
+  };
+
+  const distro = target.startsWith("wsl:") ? target.slice(4) : null;
+  const ownKeys = distro ? (wslKeys[distro] ?? []) : windowsKeys;
+  const otherKeys = distro ? windowsKeys : [];
+  const idOf = (k: SshKeyInfo) => `${k.source}:${k.key_path}`;
+  const usable = [...ownKeys, ...otherKeys].filter((k) => k.has_private);
+  const selected =
+    usable.find((k) => idOf(k) === keyId) ??
+    usable.find((k) => k.key_path === status?.signing_key) ??
+    usable[0];
+
+  const run = async (label: string, action: (t: string) => Promise<void>) => {
+    setBusy(true);
+    setResult(null);
+    try {
+      await action(target);
+    } catch (e) {
+      setResult({ ok: false, message: `${label}に失敗: ${e}` });
+      log(`${label}に失敗: ${e}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const apply = () => {
+    const email = emailRef.current?.value.trim() ?? "";
+    if (!selected) return;
+    if (!email.includes("@")) {
+      setResult({ ok: false, message: "メールアドレスを入力してください" });
+      return;
+    }
+    run("署名の設定", async (t) => {
+      let keyPath = selected.key_path;
+      if (distro && selected.source === "windows") {
+        keyPath = (await api.wslConvertPath(keyPath, distro)).linux_path;
+      }
+      setStatus(await api.gitSigningApply(t, keyPath, selected.public_key, email));
+      setResult({ ok: true, message: "署名を設定しました" });
+      log(`Git署名を設定しました（${t}）`);
+    });
+  };
+
+  const remove = () =>
+    run("署名の解除", async (t) => {
+      setStatus(await api.gitSigningRemove(t));
+      setResult({ ok: true, message: "署名を解除しました" });
+      log(`Git署名を解除しました（${t}）`);
+    });
+
+  const test = () =>
+    run("テスト署名", async (t) => {
+      const r = await api.gitSigningTest(t);
+      setResult(r);
+      log(`テスト署名${r.ok ? "成功" : "失敗"}（${t}）: ${r.message}`);
+    });
+
+  const openSigningKeyPage = async () => {
+    if (!selected) return;
+    try {
+      await navigator.clipboard.writeText(selected.public_key);
+      log("公開鍵をコピーしました。Key type は Signing Key を選んでください");
+      await openUrl("https://github.com/settings/ssh/new");
+    } catch (e) {
+      log(`GitHubの登録画面を開けません: ${e}`);
+    }
+  };
+
+  const keyOption = (k: SshKeyInfo) => (
+    <option key={idOf(k)} value={idOf(k)} disabled={!k.has_private}>
+      {k.name}
+      {k.has_private ? "" : "（秘密鍵なし）"}
+    </option>
+  );
+
+  const ready = Boolean(status?.git_available) && !busy;
+  const sshFormat = status?.format === "ssh";
+
+  return (
+    <>
+      <div className="section-head">
+        <h3>Gitコミット署名</h3>
+        <button
+          className="icon-button"
+          onClick={() => loadStatus(target)}
+          disabled={busy}
+          title="再読込"
+          aria-label="署名設定を再読込"
+        >
+          <Icon name="refresh" />
+        </button>
+      </div>
+      <div className="sign-panel">
+        <div className="sign-fields">
+          <label>
+            対象
+            <select value={target} onChange={(e) => changeTarget(e.target.value)} disabled={busy}>
+              <option value="windows">Windows</option>
+              {distros.map((d) => (
+                <option key={d.name} value={`wsl:${d.name}`}>WSL（{d.name}）</option>
+              ))}
+            </select>
+          </label>
+          <label>
+            鍵
+            <select
+              value={selected ? idOf(selected) : ""}
+              onChange={(e) => setKeyId(e.target.value)}
+              disabled={busy || !selected}
+            >
+              {!selected && <option value="">使える鍵がありません</option>}
+              {distro ? (
+                <>
+                  <optgroup label={`WSL（${distro}）`}>{ownKeys.map(keyOption)}</optgroup>
+                  <optgroup label="Windows">{otherKeys.map(keyOption)}</optgroup>
+                </>
+              ) : (
+                ownKeys.map(keyOption)
+              )}
+            </select>
+          </label>
+          <label>
+            メールアドレス
+            <input ref={emailRef} type="email" placeholder="you@example.com" />
+          </label>
+        </div>
+        {distro && selected?.source === "windows" && (
+          <p className="hint">WSLからWindowsの鍵を使うと、権限エラーになる場合があります。</p>
+        )}
+
+        {!status ? (
+          <p className="hint wrap">{statusError || "確認中…"}</p>
+        ) : !status.git_available ? (
+          <p className="hint">この対象ではgitが使えません。</p>
+        ) : (
+          <dl className="sign-status">
+            <dt>署名</dt>
+            <dd>
+              {status.commit_gpgsign ? (sshFormat ? "有効（SSH）" : "有効（SSH以外）") : "無効"}
+            </dd>
+            <dt>鍵</dt>
+            <dd>{status.signing_key || "未設定"}</dd>
+            <dt>allowed_signers</dt>
+            <dd title={status.allowed_signers_file}>
+              {status.allowed_signers_exists ? "あり" : "なし"}
+            </dd>
+          </dl>
+        )}
+
+        <div className="row">
+          <button className="primary" onClick={apply} disabled={!ready || !selected}>
+            署名を設定
+          </button>
+          <button onClick={remove} disabled={!ready || !sshFormat}>解除</button>
+          <button onClick={test} disabled={!ready}>テスト署名</button>
+          <button onClick={openSigningKeyPage} disabled={!selected} title="公開鍵をコピーして登録画面を開きます">
+            GitHubへ署名鍵を登録
+          </button>
+        </div>
+        {result && (
+          <div className={`connect-result ${result.ok ? "success" : "error"}`} role="status">
+            {result.message}
+          </div>
+        )}
+      </div>
+    </>
+  );
+}
+
 function SshTab({ settings, log }: { settings: Settings | null; log: (m: string) => void }) {
   const [localKeys, setLocalKeys] = useState<SshKeyInfo[]>([]);
   const [ghKeys, setGhKeys] = useState<GithubKey[]>([]);
   const [serverKeys, setServerKeys] = useState<Record<string, SshKeyInfo[]>>({});
   const [busy, setBusy] = useState(false);
+  // null は取得中
+  const [distros, setDistros] = useState<WslDistro[] | null>(null);
+  const [wslKeys, setWslKeys] = useState<Record<string, SshKeyInfo[]>>({});
   const nameRef = useRef<HTMLInputElement>(null);
   const commentRef = useRef<HTMLInputElement>(null);
 
@@ -945,6 +1200,25 @@ function SshTab({ settings, log }: { settings: Settings | null; log: (m: string)
     } catch (e) {
       log(`鍵一覧の取得失敗: ${e}`);
     }
+  };
+  const refreshWsl = async () => {
+    let list: WslDistro[] = [];
+    try {
+      list = await api.wslListDistros();
+    } catch (e) {
+      log(`WSLの確認に失敗: ${e}`);
+    }
+    setDistros(list);
+    await Promise.all(
+      list.map(async (d) => {
+        try {
+          const keys = await api.sshListWslKeys(d.name);
+          setWslKeys((prev) => ({ ...prev, [d.name]: keys }));
+        } catch (e) {
+          log(`${d.name}の鍵一覧の取得失敗: ${e}`);
+        }
+      }),
+    );
   };
   const refreshGh = async () => {
     try {
@@ -956,6 +1230,7 @@ function SshTab({ settings, log }: { settings: Settings | null; log: (m: string)
 
   useEffect(() => {
     refreshLocal();
+    refreshWsl();
     refreshGh();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -1052,6 +1327,30 @@ function SshTab({ settings, log }: { settings: Settings | null; log: (m: string)
 
   const servers = settings?.servers ?? [];
 
+  const keyList = (keys: SshKeyInfo[]) => (
+    <ul className="key-list">
+      {keys.map((k) => (
+        <li key={k.key_path || k.name}>
+          <div className="key-info">
+            <div className="key-title">
+              <strong className="truncate" title={k.name}>{k.name}</strong>
+              <span className="hint truncate" title={k.comment}>{k.comment}</span>
+            </div>
+            {fingerprint(k.fingerprint)}
+          </div>
+          <div className="key-actions">
+            <button onClick={() => registerGh(k)} disabled={busy}>GitHubに登録</button>
+            {servers.map((s) => (
+              <button key={s.name} onClick={() => distribute(s, k)} disabled={busy}>
+                {s.name}へ配布
+              </button>
+            ))}
+          </div>
+        </li>
+      ))}
+    </ul>
+  );
+
   return (
     <section className="page ssh-page">
       <header className="page-head">
@@ -1059,11 +1358,11 @@ function SshTab({ settings, log }: { settings: Settings | null; log: (m: string)
       </header>
 
       <div className="section-head">
-        <h3>手元の鍵</h3>
+        <h3>Windows</h3>
         <span className="hint truncate" title={settings?.ssh_dir || "~/.ssh"}>
           {settings?.ssh_dir || "~/.ssh"}
         </span>
-        <button className="icon-button" onClick={refreshLocal} disabled={busy} title="再読込" aria-label="手元の鍵を再読込">
+        <button className="icon-button" onClick={refreshLocal} disabled={busy} title="再読込" aria-label="Windowsの鍵を再読込">
           <Icon name="refresh" />
         </button>
       </div>
@@ -1074,27 +1373,41 @@ function SshTab({ settings, log }: { settings: Settings | null; log: (m: string)
           ed25519鍵を生成
         </button>
       </div>
-      <ul className="key-list">
-        {localKeys.map((k) => (
-          <li key={k.name}>
-            <div className="key-info">
-              <div className="key-title">
-                <strong className="truncate" title={k.name}>{k.name}</strong>
-                <span className="hint truncate" title={k.comment}>{k.comment}</span>
-              </div>
-              {fingerprint(k.fingerprint)}
-            </div>
-            <div className="key-actions">
-              <button onClick={() => registerGh(k)} disabled={busy}>GitHubに登録</button>
-              {servers.map((s) => (
-                <button key={s.name} onClick={() => distribute(s, k)} disabled={busy}>
-                  {s.name}へ配布
-                </button>
-              ))}
-            </div>
-          </li>
-        ))}
-      </ul>
+      {keyList(localKeys)}
+
+      <div className="section-head">
+        <h3>WSL</h3>
+        <button className="icon-button" onClick={refreshWsl} disabled={busy} title="再読込" aria-label="WSLを再読込">
+          <Icon name="refresh" />
+        </button>
+      </div>
+      {distros === null && <p className="hint">確認中…</p>}
+      {distros?.length === 0 && <p className="hint">WSLが見つかりません。</p>}
+      {distros && distros.length > 0 && (
+        <ul className="distro-list">
+          {distros.map((d) => (
+            <li key={d.name}>
+              <strong className="wrap">{d.name}</strong>
+              <span className="hint">{d.state}・WSL{d.version}</span>
+              {d.is_default && <span className="badge">既定</span>}
+            </li>
+          ))}
+        </ul>
+      )}
+      {distros?.map((d) => (
+        <div key={d.name}>
+          <h4 className="key-group wrap">WSL（{d.name}）の鍵</h4>
+          {wslKeys[d.name]?.length === 0 && <p className="hint">鍵がありません。</p>}
+          {keyList(wslKeys[d.name] ?? [])}
+        </div>
+      ))}
+
+      <GitSigningPanel
+        distros={distros ?? []}
+        windowsKeys={localKeys}
+        wslKeys={wslKeys}
+        log={log}
+      />
 
       <div className="section-head">
         <h3>GitHubに登録済み</h3>

@@ -14,6 +14,12 @@ pub struct SshKeyInfo {
     pub fingerprint: String,
     pub comment: String,
     pub has_private: bool,
+    /// 鍵の置き場所: windows / wsl
+    pub source: String,
+    /// source が wsl のときのディストリビューション名
+    pub distro: Option<String>,
+    /// git側から見た秘密鍵のパス（WSLはLinuxパス）。手元に無いサーバー側の鍵では空
+    pub key_path: String,
 }
 
 fn key_info(name: &str, pub_text: &str, has_private: bool) -> Option<SshKeyInfo> {
@@ -25,13 +31,30 @@ fn key_info(name: &str, pub_text: &str, has_private: bool) -> Option<SshKeyInfo>
         fingerprint: pk.fingerprint(HashAlg::Sha256).to_string(),
         comment,
         has_private,
+        source: "windows".to_string(),
+        distro: None,
+        key_path: String::new(),
     })
 }
 
-#[tauri::command]
-pub fn ssh_list_keys(app: tauri::AppHandle) -> Result<Vec<SshKeyInfo>, String> {
-    let s = settings::load(&app)?;
-    let dir = Path::new(&s.ssh_dir);
+/// 手元のSSHフォルダにある鍵として、置き場所の情報を付ける
+fn with_location(mut info: SshKeyInfo, dir: &str) -> SshKeyInfo {
+    if let Some(w) = wsl::parse_wsl_unc(dir) {
+        info.source = "wsl".to_string();
+        info.key_path = format!("{}/{}", w.linux.trim_end_matches('/'), info.name);
+        info.distro = Some(w.distro);
+    } else {
+        info.key_path = Path::new(dir)
+            .join(&info.name)
+            .to_string_lossy()
+            .to_string();
+    }
+    info
+}
+
+/// フォルダ内の公開鍵を一覧にする。秘密鍵は有無だけを確認し、中身は読まない
+fn list_keys_in(dir_text: &str) -> Result<Vec<SshKeyInfo>, String> {
+    let dir = Path::new(dir_text);
     let mut keys = Vec::new();
     if !dir.exists() {
         return Ok(keys);
@@ -48,13 +71,39 @@ pub fn ssh_list_keys(app: tauri::AppHandle) -> Result<Vec<SshKeyInfo>, String> {
                     .to_string();
                 let has_private = dir.join(&name).exists();
                 if let Some(info) = key_info(&name, &text, has_private) {
-                    keys.push(info);
+                    keys.push(with_location(info, dir_text));
                 }
             }
         }
     }
     keys.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(keys)
+}
+
+/// WSL側 ~/.ssh の鍵一覧。読めなければ空にする
+fn list_wsl_keys_inner(distro: &str) -> Vec<SshKeyInfo> {
+    if wsl::validate_distro(distro).is_err() {
+        return Vec::new();
+    }
+    let Some(home) = wsl::wsl_home(distro) else {
+        return Vec::new();
+    };
+    let ssh_dir = format!("{}/.ssh", home.trim_end_matches('/'));
+    list_keys_in(&wsl::unc_for(distro, &ssh_dir)).unwrap_or_default()
+}
+
+#[tauri::command]
+pub async fn ssh_list_keys(app: tauri::AppHandle) -> Result<Vec<SshKeyInfo>, String> {
+    tauri::async_runtime::spawn_blocking(move || list_keys_in(&settings::load(&app)?.ssh_dir))
+        .await
+        .map_err(|e| format!("SSH鍵の一覧取得に失敗しました: {e}"))?
+}
+
+#[tauri::command]
+pub async fn ssh_list_wsl_keys(distro: String) -> Result<Vec<SshKeyInfo>, String> {
+    tauri::async_runtime::spawn_blocking(move || list_wsl_keys_inner(&distro))
+        .await
+        .map_err(|e| format!("SSH鍵の一覧取得に失敗しました: {e}"))
 }
 
 #[tauri::command]
@@ -95,7 +144,9 @@ pub fn ssh_generate(
         .map_err(|e| format!("公開鍵を変換できません: {e}"))?;
     fs::write(&pub_path, format!("{pub_text}\n"))
         .map_err(|e| format!("公開鍵を書けません: {e}"))?;
-    key_info(&name, &pub_text, true).ok_or_else(|| "生成した鍵を読めません".to_string())
+    key_info(&name, &pub_text, true)
+        .map(|info| with_location(info, &s.ssh_dir))
+        .ok_or_else(|| "生成した鍵を読めません".to_string())
 }
 
 #[cfg(unix)]
@@ -280,3 +331,37 @@ pub fn server_remove(
 }
 
 pub fn _unused(_p: PathBuf) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti test";
+
+    #[test]
+    fn lists_keys_with_location() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.pub"), KEY).unwrap();
+        fs::write(dir.path().join("a"), "").unwrap();
+        fs::write(dir.path().join("b.pub"), KEY).unwrap();
+        let keys = list_keys_in(&dir.path().to_string_lossy()).unwrap();
+        assert_eq!(keys.len(), 2);
+        assert!(keys
+            .iter()
+            .all(|k| k.source == "windows" && k.distro.is_none()));
+        assert_eq!(Path::new(&keys[0].key_path), dir.path().join("a"));
+        assert_eq!(Path::new(&keys[1].key_path), dir.path().join("b"));
+        assert!(keys[0].has_private && !keys[1].has_private);
+    }
+
+    #[test]
+    fn wsl_folder_keys_use_linux_path() {
+        let info = key_info("id", KEY, true).unwrap();
+        assert_eq!(info.key_path, "");
+        let info = with_location(info, r"\\wsl.localhost\Ubuntu\home\you\.ssh");
+        assert_eq!(info.source, "wsl");
+        assert_eq!(info.distro.as_deref(), Some("Ubuntu"));
+        assert_eq!(info.key_path, "/home/you/.ssh/id");
+    }
+}

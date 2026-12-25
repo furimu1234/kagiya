@@ -19,6 +19,10 @@ import type {
   BrowserLoadResult,
   BrowserPreview,
   BrowserSaveResult,
+  WslDistro,
+  WslConvertedPath,
+  GitSigningStatus,
+  GitSigningTest,
 } from "./types";
 
 export const api = {
@@ -38,6 +42,21 @@ export const api = {
     invoke<string>("env_create_pr", { file, title, body }),
   deployStatus: (file: string) =>
     invoke<DeployStatus>("deploy_status", { file }),
+
+  wslListDistros: () => invoke<WslDistro[]>("wsl_list_distros"),
+  wslConvertPath: (path: string, distro: string | null) =>
+    invoke<WslConvertedPath>("wsl_convert_path", { path, distro }),
+  sshListWslKeys: (distro: string) =>
+    invoke<SshKeyInfo[]>("ssh_list_wsl_keys", { distro }),
+
+  gitSigningStatus: (target: string) =>
+    invoke<GitSigningStatus>("git_signing_status", { target }),
+  gitSigningApply: (target: string, keyPath: string, publicKey: string, email: string) =>
+    invoke<GitSigningStatus>("git_signing_apply", { target, keyPath, publicKey, email }),
+  gitSigningRemove: (target: string) =>
+    invoke<GitSigningStatus>("git_signing_remove", { target }),
+  gitSigningTest: (target: string) =>
+    invoke<GitSigningTest>("git_signing_test", { target }),
 
   sshListKeys: () => invoke<SshKeyInfo[]>("ssh_list_keys"),
   sshGenerate: (name: string, comment: string) =>

@@ -77,6 +77,41 @@ export interface SshKeyInfo {
   fingerprint: string;
   comment: string;
   has_private: boolean;
+  source: "windows" | "wsl";
+  distro: string | null;
+  /** git側から見える形式の秘密鍵パス（WindowsはWindowsパス、WSLはLinuxパス） */
+  key_path: string;
+}
+
+export interface WslDistro {
+  name: string;
+  state: string;
+  version: number;
+  is_default: boolean;
+}
+
+export interface WslConvertedPath {
+  windows_path: string;
+  linux_path: string;
+  distro: string | null;
+}
+
+export interface GitSigningStatus {
+  target: string;
+  git_available: boolean;
+  user_name: string;
+  user_email: string;
+  format: string;
+  signing_key: string;
+  commit_gpgsign: boolean;
+  tag_gpgsign: boolean;
+  allowed_signers_file: string;
+  allowed_signers_exists: boolean;
+}
+
+export interface GitSigningTest {
+  ok: boolean;
+  message: string;
 }
 
 export interface GithubKey {
